@@ -206,7 +206,7 @@ describe('parseHtml', () => {
     expect(result.fullText).not.toContain('<source')
   })
 
-  it('extracts first srcset URL when img has no src', async () => {
+  it('extracts largest srcset URL when img has no src', async () => {
     const html = articleHtml(`
       <picture>
         <img srcset="https://example.com/first.jpg 400w, https://example.com/second.jpg 800w" alt="Test"/>
@@ -217,7 +217,7 @@ describe('parseHtml', () => {
 
     const result = parseHtml({ html, articleUrl: 'https://example.com/post' })
 
-    expect(result.fullText).toContain('first.jpg')
+    expect(result.fullText).toContain('second.jpg')
   })
 
   it('creates img from source srcset when picture has no img child', async () => {
@@ -533,5 +533,57 @@ describe('markdownToExcerpt', () => {
   it('collapses whitespace', () => {
     const md = 'Line one.\n\nLine two.  Spaces.'
     expect(markdownToExcerpt(md)).toBe('Line one. Line two. Spaces.')
+  })
+})
+
+describe('stripHeavyTags — structure preservation', () => {
+  it('keeps JSON-LD scripts in any quote style/attribute order, strips others', () => {
+    const html = [
+      '<script type="application/ld+json">{"a":1}</script>',
+      "<script type='application/ld+json'>{\"b\":2}</script>",
+      '<script id="x" type=application/ld+json>{"c":3}</script>',
+      '<script>alert(1)</script>',
+      '<script type="text/javascript">evil()</script>',
+    ].join('')
+    const out = stripHeavyTags(html)
+    expect(out).toContain('{"a":1}')
+    expect(out).toContain('"b":2')
+    expect(out).toContain('"c":3')
+    expect(out).not.toContain('alert')
+    expect(out).not.toContain('evil')
+  })
+
+  it('unwraps a form that wraps real content, drops a plain form', () => {
+    expect(stripHeavyTags('<form id="f"><main><p>Body</p></main></form>')).toBe('<main><p>Body</p></main>')
+    expect(stripHeavyTags('<div><form><input name="q"></form></div>')).toBe('<div></div>')
+  })
+
+  it('keeps header inside article, strips header outside', () => {
+    const out = stripHeavyTags('<header>SITE</header><article><header><img src="hero.jpg"></header><p>t</p></article>')
+    expect(out).not.toContain('SITE')
+    expect(out).toContain('hero.jpg')
+  })
+
+  it('keeps the real image from a lazy placeholder + noscript pair', () => {
+    const out = stripHeavyTags('<img src="data:image/gif;base64,R0lG" class="lazy"><noscript><img src="real.jpg"></noscript>')
+    expect(out).toBe('<img src="real.jpg">')
+  })
+})
+
+describe('isBotBlockPage — length gating and new phrases', () => {
+  it('ignores soft phrases inside a long legitimate article', () => {
+    const long = 'Der Zugang wurde mit "Access Denied" quittiert. ' + 'Ein langer Absatz mit normalem Text. '.repeat(80)
+    expect(isBotBlockPage(long)).toBe(false)
+  })
+
+  it('still detects hard phrases in long texts', () => {
+    expect(isBotBlockPage('x '.repeat(2000) + 'please verify you are a human')).toBe(true)
+  })
+
+  it('detects German and DataDome interstitials on short texts', () => {
+    expect(isBotBlockPage('Zugriff verweigert')).toBe(true)
+    expect(isBotBlockPage('Bitte bestätigen Sie, dass Sie ein Mensch sind')).toBe(true)
+    expect(isBotBlockPage('<iframe src="https://geo.captcha-delivery.com/captcha/">')).toBe(true)
+    expect(isBotBlockPage('Please complete the CAPTCHA to continue')).toBe(true)
   })
 })

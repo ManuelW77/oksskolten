@@ -1604,8 +1604,8 @@ describe('fetchSingleFeed — content extraction', () => {
     const { getDb } = await import('./db.js')
     const row = getDb().prepare('SELECT full_text FROM articles WHERE url = ?').get('https://example.com/nosrc') as { full_text: string }
     expect(row.full_text).toBeTruthy()
-    // Should fall back to first srcset URL
-    expect(row.full_text).toContain('https://example.com/images/hero-1x.jpg')
+    // Should fall back to the largest srcset candidate
+    expect(row.full_text).toContain('https://example.com/images/hero-2x.jpg')
     expect(row.full_text).not.toContain('<picture>')
   })
 
@@ -3052,5 +3052,51 @@ describe('fetchAllFeeds — retry backoff', () => {
     expect(row.last_error).toBeNull()
     // Still needs another attempt later — counted like a failed retry for backoff purposes
     expect(row.retry_count).toBe(1)
+  })
+})
+
+describe('fetchAllFeeds — bot block and retry handling', () => {
+  let fetchAllFeeds: typeof import('./fetcher.js').fetchAllFeeds
+  beforeEach(async () => {
+    fetchAllFeeds = (await import('./fetcher.js')).fetchAllFeeds
+  })
+
+  it('flags a bot-block page without excerpt fallback as an error, not as full text', async () => {
+    const feed = seedFeed()
+    const rssXml = rss20Xml('Test', [{ title: 'Blocked', link: 'https://example.com/blocked' }])
+    mockFetch.mockImplementation((url: string | URL) => {
+      const u = url.toString()
+      if (u === feed.rss_url) return Promise.resolve(mockResponse(rssXml, { headers: { 'content-type': 'application/rss+xml' } }))
+      return Promise.resolve(mockResponse('Please verify you are a human to continue.'))
+    })
+
+    await fetchAllFeeds()
+
+    const { getDb } = await import('./db.js')
+    const row = getDb().prepare('SELECT full_text, last_error FROM articles WHERE url = ?').get('https://example.com/blocked') as { full_text: string | null; last_error: string | null }
+    expect(row.full_text).toBeNull()
+    expect(row.last_error).toBe('bot block page')
+  })
+
+  it('retry uses the feed requires_js_challenge flag (goes straight to the browser)', async () => {
+    const feed = seedFeed()
+    const { getDb } = await import('./db.js')
+    getDb().prepare('UPDATE feeds SET requires_js_challenge = 1 WHERE id = ?').run(feed.id)
+    insertArticle({
+      feed_id: feed.id,
+      title: 'JS Retry',
+      url: 'https://example.com/js-retry',
+      published_at: '2024-01-01T00:00:00Z',
+      full_text: null,
+      last_error: 'fetchFullText: HTTP 403',
+    })
+    mockFetch.mockImplementation(() => Promise.resolve(mockResponse('', { status: 404 })))
+    mockFlareSolverr.mockResolvedValue(null)
+
+    await fetchAllFeeds()
+
+    expect(mockFlareSolverr).toHaveBeenCalled()
+    const calledUrls = mockFetch.mock.calls.map(c => c[0].toString())
+    expect(calledUrls).not.toContain('https://example.com/js-retry')
   })
 })

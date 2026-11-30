@@ -3,6 +3,7 @@ import {
   countStaleArticlesByFeed,
   getArticlesNeedingRefresh,
   getExistingArticleUrls,
+  getFeedById,
   getRetryArticles,
   getRetryStats,
   insertArticle,
@@ -17,7 +18,9 @@ import {
   type Article,
 } from './db.js'
 
-import { Semaphore, CONCURRENCY, errorMessage } from './fetcher/util.js'
+import { Semaphore, KeyedSemaphore, hostOf, isAnchorUrl, CONCURRENCY, RETRY_MAX_ATTEMPTS, RETRY_BATCH_LIMIT, errorMessage } from './fetcher/util.js'
+import { hostBackoff } from './fetcher/hostBackoff.js'
+import { HttpStatusError } from './fetcher/http.js'
 import { detectAndStoreSimilarArticles } from './similarity.js'
 import { type FetchProgressEvent, emitProgress, markFeedDone } from './fetcher/progress.js'
 import { fetchFullText, isBotBlockPage, convertHtmlToMarkdown, markdownToExcerpt, MIN_EXTRACTED_LENGTH } from './fetcher/content.js'
@@ -28,6 +31,27 @@ import { autoSummarizeIfNeeded } from './fetcher/label-summarize.js'
 import { logger } from './logger.js'
 
 const log = logger.child('fetcher')
+
+/** Max concurrent article fetches per host (politeness), within the global CONCURRENCY. */
+const PER_HOST_CONCURRENCY = 2
+const hostLimiter = new KeyedSemaphore(PER_HOST_CONCURRENCY)
+
+/** Retry candidates fetched per run before paused hosts are filtered out (batch size stays RETRY_BATCH_LIMIT). */
+const RETRY_CANDIDATE_POOL = Math.max(RETRY_BATCH_LIMIT * 20, 100)
+
+/** Bounds fire-and-forget auto-summarization so a big batch can't flood the AI provider. */
+const summarizeSemaphore = new Semaphore(2)
+function scheduleAutoSummarize(articleId: number, fullText: string | null, isExcerptOnly: boolean): void {
+  void summarizeSemaphore.run(() => autoSummarizeIfNeeded(articleId, fullText, isExcerptOnly))
+}
+
+/**
+ * Run `fn` under the per-host limit first, then the global semaphore, so a slow
+ * host's waiting tasks never occupy global slots.
+ */
+function runPolite<T>(semaphore: Semaphore, url: string, fn: () => Promise<T>): Promise<T> {
+  return hostLimiter.run(hostOf(url), () => semaphore.run(fn))
+}
 
 // --- Re-exports (preserve existing import sites) ---
 export { normalizeDate } from './fetcher/util.js'
@@ -104,7 +128,12 @@ export interface FetchedContent {
   lastError: string | null
   /** Title extracted by fetchFullText (from OGP etc.) */
   title: string | null
+  /** The host is paused by the circuit breaker: nothing was fetched */
+  deferredByBackoff?: boolean
 }
+
+/** Statuses that count towards the per-host circuit breaker (after the browser fallback also failed). */
+const BLOCKING_STATUSES = new Set([403, 429, 503])
 
 export async function fetchArticleContent(
   url: string,
@@ -114,6 +143,13 @@ export async function fetchArticleContent(
     listingExcerpt?: string
     /** Existing article data for retry (skips fetch if full_text present and not excerpt-only) */
     existingArticle?: { full_text: string | null; full_text_is_excerpt?: number; og_image: string | null; lang: string | null }
+    /**
+     * Honour the per-host backoff (background feed/retry fetches). Omitted for
+     * user-initiated fetches (clip, manual refetch), which always go through.
+     */
+    respectHostBackoff?: boolean
+    /** Called right before the first network request (not when the fetch is skipped or deferred) */
+    onFetchStart?: () => void
   },
 ): Promise<FetchedContent> {
   let fullText: string | null = null
@@ -123,6 +159,8 @@ export async function fetchArticleContent(
   let lang: string | null = null
   let lastError: string | null = null
   let title: string | null = null
+  let consentWall = false
+  let deferredByBackoff = false
 
   const existing = options?.existingArticle
   // An excerpt-fallback article never got genuine page extraction, so a retry
@@ -133,7 +171,7 @@ export async function fetchArticleContent(
   // For anchor-link articles (URL has # fragment), the page is shared across
   // multiple items, so page fetch would return irrelevant content. Use RSS
   // inline content (content:encoded) directly if available.
-  const isAnchorLink = url.includes('#')
+  const isAnchorLink = isAnchorUrl(url)
 
   if (existing?.full_text && !existingExcerpt) {
     fullText = existing.full_text
@@ -142,14 +180,37 @@ export async function fetchArticleContent(
     fullText = convertHtmlToMarkdown(options.listingExcerpt)
     excerpt = markdownToExcerpt(fullText)
   } else {
-    try {
-      const result = await fetchFullText(url, { requiresJsChallenge: options?.requiresJsChallenge })
-      fullText = result.fullText
-      ogImage = result.ogImage
-      excerpt = result.excerpt
-      title = result.title
-    } catch (err) {
-      lastError = `fetchFullText: ${errorMessage(err)}`
+    const host = hostOf(url)
+    const gate = options?.respectHostBackoff ? hostBackoff.check(host) : 'go'
+    if (gate === 'paused') {
+      // Circuit breaker open: no HTTP or browser call. New articles still get the
+      // excerpt fallback below (or 'host backoff'), so they appear at once.
+      deferredByBackoff = true
+      lastError = 'host backoff'
+    } else {
+      let outcomeRecorded = false
+      try {
+        options?.onFetchStart?.()
+        const result = await fetchFullText(url, { requiresJsChallenge: options?.requiresJsChallenge })
+        fullText = result.fullText
+        ogImage = result.ogImage
+        excerpt = result.excerpt
+        title = result.title
+        consentWall = result.wall === 'consent'
+        // Blocked outcomes (bot-block page, consent wall) count; anything else that answered is a success
+        outcomeRecorded = true
+        if (result.wall) hostBackoff.recordBlocked(host)
+        else hostBackoff.recordSuccess(host)
+      } catch (err) {
+        lastError = `fetchFullText: ${errorMessage(err)}`
+        if (err instanceof HttpStatusError && BLOCKING_STATUSES.has(err.status)) {
+          outcomeRecorded = true
+          hostBackoff.recordBlocked(host, err.retryAfterMs)
+        }
+      } finally {
+        // Network errors, 404/500 etc. are neutral but must free a half-open probe slot
+        if (!outcomeRecorded) hostBackoff.recordNeutral(host)
+      }
     }
   }
 
@@ -161,7 +222,7 @@ export async function fetchArticleContent(
   // also uses MIN_EXTRACTED_LENGTH) have both failed to produce enough content.
   if (options?.listingExcerpt || existingExcerpt) {
     const extractedLen = fullText?.replace(/\s+/g, ' ').trim().length ?? 0
-    const shouldFallback = !fullText || isBotBlockPage(fullText) || extractedLen < MIN_EXTRACTED_LENGTH
+    const shouldFallback = !fullText || consentWall || isBotBlockPage(fullText) || extractedLen < MIN_EXTRACTED_LENGTH
     if (shouldFallback) {
       const fallbackText = options?.listingExcerpt ? convertHtmlToMarkdown(options.listingExcerpt) : existingExcerpt!
       const fallbackLen = fallbackText.replace(/\s+/g, ' ').trim().length
@@ -177,6 +238,14 @@ export async function fetchArticleContent(
     }
   }
 
+  // A bot-block page or consent wall that survived (no excerpt fallback) is not
+  // an article: drop it and flag an error so the retry queue picks it up again.
+  if (fullText && !isExcerptFallback && !lastError && (consentWall || isBotBlockPage(fullText))) {
+    fullText = null
+    excerpt = null
+    lastError = consentWall ? 'consent wall' : 'bot block page'
+  }
+
   // Step 2: Detect language (local, no API call)
   if (fullText && !(existing?.lang)) {
     lang = detectLanguage(fullText)
@@ -184,7 +253,7 @@ export async function fetchArticleContent(
     lang = existing.lang
   }
 
-  return { fullText, isExcerptFallback, ogImage, excerpt, lang, lastError, title }
+  return { fullText, isExcerptFallback, ogImage, excerpt, lang, lastError, title, ...(deferredByBackoff ? { deferredByBackoff } : {}) }
 }
 
 // --- Article processing ---
@@ -207,15 +276,35 @@ interface RetryArticle {
 
 type ArticleTask = NewArticle | RetryArticle
 
-/** Returns true if the retry article still needs another retry attempt (error, or still excerpt-only) after processing. */
-async function processArticle(task: ArticleTask): Promise<boolean> {
-  const articleUrl = task.kind === 'new' ? task.url : task.article.url
+const taskUrl = (task: ArticleTask): string => (task.kind === 'new' ? task.url : task.article.url)
+
+/**
+ * 'retry': a retry article still needs another attempt (error, or still excerpt-only).
+ * 'deferred': the host is paused by the circuit breaker and a retry row was left untouched
+ * (no retry_count / last_retry_at change). 'done': nothing more to do.
+ */
+type ProcessOutcome = 'done' | 'retry' | 'deferred'
+
+async function processArticle(task: ArticleTask): Promise<ProcessOutcome> {
+  const articleUrl = taskUrl(task)
+
+  const requiresJsChallenge = task.kind === 'new'
+    ? task.requires_js_challenge
+    : !!getFeedById(task.article.feed_id)?.requires_js_challenge
 
   const content = await fetchArticleContent(articleUrl, {
-    requiresJsChallenge: task.kind === 'new' ? task.requires_js_challenge : undefined,
+    requiresJsChallenge,
     listingExcerpt: task.kind === 'new' ? task.excerpt : undefined,
     existingArticle: task.kind === 'retry' ? task.article : undefined,
+    respectHostBackoff: true,
+    // Only a retry that really hits the network counts as an attempt
+    onFetchStart: task.kind === 'retry'
+      ? () => updateArticleContent(task.article.id, { last_retry_at: new Date().toISOString() })
+      : undefined,
   })
+
+  // Paused host: a retry row stays exactly as it is (it keeps its text and retry budget)
+  if (task.kind === 'retry' && content.deferredByBackoff) return 'deferred'
 
   const effectiveLang = content.lang || (task.kind === 'retry' ? task.article.lang : null)
 
@@ -239,7 +328,7 @@ async function processArticle(task: ArticleTask): Promise<boolean> {
       // Fire-and-forget: detect similar articles asynchronously
       void detectAndStoreSimilarArticles(articleId, task.title, task.feed_id, task.published_at)
       // Fire-and-forget: auto-summarize if article matches a label with auto_summarize=1
-      void autoSummarizeIfNeeded(articleId, content.fullText, content.isExcerptFallback)
+      scheduleAutoSummarize(articleId, content.fullText, content.isExcerptFallback)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (!msg.includes('UNIQUE constraint failed')) {
@@ -247,16 +336,22 @@ async function processArticle(task: ArticleTask): Promise<boolean> {
       }
     }
   } else {
+    // A failed retry must not wipe what is already stored (undefined = unchanged).
+    const genuine = !!content.fullText && !content.isExcerptFallback && !content.lastError
+    const wasExcerptOnly = !!task.article.full_text_is_excerpt
     updateArticleContent(task.article.id, {
       lang: effectiveLang,
-      full_text: content.fullText,
-      full_text_is_excerpt: content.isExcerptFallback ? 1 : 0,
-      excerpt: content.excerpt,
-      og_image: content.ogImage,
+      full_text: content.fullText ?? undefined,
+      full_text_is_excerpt: content.fullText ? (content.isExcerptFallback ? 1 : 0) : undefined,
+      excerpt: content.excerpt ?? undefined,
+      og_image: content.ogImage ?? undefined,
       last_error: content.lastError,
+      // Derived data was built from the old excerpt-only text: regenerate on next access
+      ...(genuine && wasExcerptOnly ? { summary: null, full_text_translated: null, translated_lang: null } : {}),
     })
+    if (genuine) scheduleAutoSummarize(task.article.id, content.fullText, false)
   }
-  return !!content.lastError || content.isExcerptFallback
+  return content.lastError || content.isExcerptFallback ? 'retry' : 'done'
 }
 
 // --- Single feed fetch ---
@@ -336,7 +431,7 @@ export async function fetchSingleFeed(
   log.info(`Feed ${feed.name}: processing ${total} articles`)
   await Promise.all(
     tasks.map(task =>
-      semaphore.run(async () => {
+      runPolite(semaphore, taskUrl(task), async () => {
         try {
           await processArticle(task)
           if (task.kind === 'new') {
@@ -441,9 +536,13 @@ export async function fetchAllFeeds(
   if (retryStats.eligible > 0 || retryStats.backoff_waiting > 0 || retryStats.exceeded > 0) {
     log.info(`Retry: ${retryStats.eligible} eligible, ${retryStats.backoff_waiting} backoff-waiting, ${retryStats.exceeded} exceeded max attempts`)
   }
-  const retryArticles = getRetryArticles()
+  // Fetch a wider candidate pool and drop rows of paused hosts, so a few blocked
+  // hosts cannot occupy the small per-run batch and starve everything else.
+  const retryArticles = getRetryArticles(RETRY_MAX_ATTEMPTS, RETRY_CANDIDATE_POOL)
+    .filter(a => !hostBackoff.isPaused(hostOf(a.url)))
+    .slice(0, RETRY_BATCH_LIMIT)
+  // last_retry_at is stamped in processArticle, right before the network request
   for (const article of retryArticles) {
-    updateArticleContent(article.id, { last_retry_at: new Date().toISOString() })
     allTasks.push({ kind: 'retry', article })
   }
 
@@ -473,10 +572,13 @@ export async function fetchAllFeeds(
   const processingSemaphore = new Semaphore(CONCURRENCY)
   await Promise.all(
     allTasks.map(task =>
-      processingSemaphore.run(async () => {
+      runPolite(processingSemaphore, taskUrl(task), async () => {
         let retryFailed = false
+        let deferred = false
         try {
-          retryFailed = await processArticle(task)
+          const outcome = await processArticle(task)
+          retryFailed = outcome === 'retry'
+          deferred = outcome === 'deferred'
         } catch (err) {
           log.error('Article error:', err)
           retryFailed = true
@@ -489,7 +591,7 @@ export async function fetchAllFeeds(
         }
         // Single place where retry_count is incremented — covers both
         // the returned-error path and the thrown-exception path.
-        if (task.kind === 'retry' && retryFailed) {
+        if (task.kind === 'retry' && retryFailed && !deferred) {
           updateArticleContent(task.article.id, {
             retry_count: (task.article.retry_count ?? 0) + 1,
           })

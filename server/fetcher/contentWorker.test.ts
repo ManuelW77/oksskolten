@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseHtml } from './contentWorker.js'
+import { parseHtml, largestSrcsetUrl } from './contentWorker.js'
 
 const BASE_URL = 'https://example.com/article'
 
@@ -155,5 +155,55 @@ describe('parseHtml', () => {
     const result = parseHtml({ html, articleUrl: BASE_URL })
     expect(result.excerpt).not.toContain('[Click here]')
     expect(result.excerpt).toContain('Click here')
+  })
+})
+
+describe('parseHtml — JSON-LD, images, URLs', () => {
+  const para = 'Dies ist ein ausreichend langer Absatz des Artikeltextes mit vielen Worten darin. '
+  const body = Array.from({ length: 6 }, () => para).join('\n\n')
+  const ld = (obj: unknown) => `<script type="application/ld+json">${JSON.stringify(obj)}</script>`
+  const paywalled = '<article><p>Teaser only.</p></article>'
+
+  it('reads articleBody from @graph and newer article types', () => {
+    const html = makeHtml(paywalled, ld({ '@graph': [{ '@type': 'WebSite' }, { '@type': 'OpinionNewsArticle', articleBody: body }] }))
+    expect(parseHtml({ html, articleUrl: BASE_URL }).fullText).toContain('ausreichend langer Absatz')
+  })
+
+  it('converts HTML in articleBody to text and splits single-newline bodies', () => {
+    const htmlBody = Array.from({ length: 6 }, () => `<p>${para} &amp; mehr</p>`).join('')
+    const r1 = parseHtml({ html: makeHtml(paywalled, ld({ '@type': 'NewsArticle', articleBody: htmlBody })), articleUrl: BASE_URL })
+    expect(r1.fullText).not.toContain('<p>')
+    expect(r1.fullText).not.toContain('&lt;')
+    expect(r1.fullText).toContain('& mehr')
+
+    const lines = Array.from({ length: 6 }, () => para).join('\n')
+    const r2 = parseHtml({ html: makeHtml(paywalled, ld({ '@type': 'Article', articleBody: lines })), articleUrl: BASE_URL })
+    expect(r2.fullText.split('\n\n').length).toBeGreaterThanOrEqual(6)
+  })
+
+  it('does not throw on an invalid og:image', () => {
+    const html = makeHtml('<article><p>' + para.repeat(8) + '</p></article>', '<meta property="og:image" content="http://[bad">')
+    expect(parseHtml({ html, articleUrl: BASE_URL }).ogImage).toBeNull()
+  })
+
+  it('picks the largest srcset candidate and tolerates commas in URLs', () => {
+    expect(largestSrcsetUrl('a.jpg 320w, b.jpg 1280w, c.jpg 640w')).toBe('b.jpg')
+    expect(largestSrcsetUrl('https://cdn/x/w_100,h_50/a.jpg 100w, https://cdn/x/w_900,h_450/a.jpg 900w'))
+      .toBe('https://cdn/x/w_900,h_450/a.jpg')
+    expect(largestSrcsetUrl('a.jpg 1x, b.jpg 2x')).toBe('b.jpg')
+  })
+
+  it('resolves <picture> to the largest absolute image and survives bad URLs', () => {
+    const html = makeHtml(`<article><p>${para.repeat(8)}</p>
+      <picture><source srcset="/s.jpg 300w, /l.jpg 1200w"><img alt="x"></picture>
+      <picture><source srcset="http://[bad 100w"><img alt="y"></picture></article>`)
+    const { fullText } = parseHtml({ html, articleUrl: BASE_URL })
+    expect(fullText).toContain('https://example.com/l.jpg')
+  })
+
+  it('resolves lazy images (data-src) to absolute URLs', () => {
+    const html = makeHtml(`<article><p>${para.repeat(8)}</p>
+      <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/img/lazy.jpg" alt="lazy"></article>`)
+    expect(parseHtml({ html, articleUrl: BASE_URL }).fullText).toContain('https://example.com/img/lazy.jpg')
   })
 })

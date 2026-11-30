@@ -670,3 +670,22 @@ describe('discoverRssUrl', () => {
     expect(result.title).toBe('Test Blog')  // feed title, not "My Blog" from HTML
   })
 })
+
+describe('fetchAndParseRss — rate limit vs browser fallback', () => {
+  it('rethrows RateLimitError for 503 when the browser fallback fails', async () => {
+    const res = mockResponse('', false, 503)
+    res.headers.set('retry-after', '60')
+    mockSafeFetch.mockResolvedValue(res)
+    await expect(fetchAndParseRss({
+      id: 1, name: 't', url: 'https://example.com', rss_url: 'https://example.com/rss',
+    } as any)).rejects.toMatchObject({ retryAfterSeconds: 60 })
+  })
+
+  it('throws RateLimitError for 429 without a fallback', async () => {
+    const res = mockResponse('', false, 429)
+    mockSafeFetch.mockResolvedValue(res)
+    await expect(fetchAndParseRss({
+      id: 1, name: 't', url: 'https://example.com', rss_url: 'https://example.com/rss',
+    } as any)).rejects.toBeInstanceOf(RateLimitError)
+  })
+})

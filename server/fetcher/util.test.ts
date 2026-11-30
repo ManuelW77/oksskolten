@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { Semaphore, errorMessage, normalizeDate, CONCURRENCY } from './util.js'
+import { Semaphore, isAnchorUrl, errorMessage, normalizeDate, CONCURRENCY } from './util.js'
 
 // --- CONCURRENCY ---
 
@@ -147,5 +147,56 @@ describe('normalizeDate', () => {
     const result = normalizeDate('2025-01-15')
     expect(result).not.toBeNull()
     expect(result).toContain('2025-01-15')
+  })
+})
+
+// --- Semaphore handoff / KeyedSemaphore ---
+
+describe('Semaphore slot handoff', () => {
+  it('never exceeds max when a new caller arrives right after a release', async () => {
+    const sem = new Semaphore(1)
+    let active = 0
+    let maxActive = 0
+    const task = async () => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      await new Promise(r => setTimeout(r, 5))
+      active--
+    }
+    const first = sem.run(task)
+    const waiter = sem.run(task)
+    await first
+    // Arrives after the first task released but before the waiter resumed
+    const late = sem.run(task)
+    await Promise.all([waiter, late])
+    expect(maxActive).toBe(1)
+  })
+})
+
+describe('KeyedSemaphore', () => {
+  it('limits per key independently and cleans up idle keys', async () => {
+    const { KeyedSemaphore } = await import('./util.js')
+    const ks = new KeyedSemaphore(2)
+    const active: Record<string, number> = { a: 0, b: 0 }
+    const max: Record<string, number> = { a: 0, b: 0 }
+    const run = (k: string) => ks.run(k, async () => {
+      active[k]++
+      max[k] = Math.max(max[k], active[k])
+      await new Promise(r => setTimeout(r, 5))
+      active[k]--
+    })
+    await Promise.all([run('a'), run('a'), run('a'), run('a'), run('b')])
+    expect(max.a).toBe(2)
+    expect(max.b).toBe(1)
+    expect(ks.size).toBe(0)
+  })
+})
+
+describe('isAnchorUrl', () => {
+  it('treats section anchors as anchors but not tracking fragments', () => {
+    expect(isAnchorUrl('https://e.com/changelog#v2.0')).toBe(true)
+    expect(isAnchorUrl('https://www.spiegel.de/a-1#ref=rss')).toBe(false)
+    expect(isAnchorUrl('https://e.com/a#xtor=RSS-1')).toBe(false)
+    expect(isAnchorUrl('https://e.com/a')).toBe(false)
   })
 })

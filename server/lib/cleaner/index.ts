@@ -2,9 +2,45 @@ import { buildPipelineConfig, TEST_ATTRIBUTES, ALLOWED_EMPTY_ELEMENTS, type Clea
 import { removeBySelectors } from './selector-remover.js'
 import { scoreAndRemoveNonContent } from './content-scorer.js'
 import { normalizeHtml } from './html-normalizer.js'
+import { removeConsentBanners, adaptAmpElements } from './consent-banner.js'
 import { logger } from '../../logger.js'
 
 const log = logger.child('cleaner')
+
+const LAZY_SRC_ATTRS = ['data-src', 'data-original', 'data-lazy-src', 'data-lazy']
+const LAZY_SRCSET_ATTRS = ['data-srcset', 'data-lazy-srcset']
+const PLACEHOLDER_SRC_RE = /^data:|placeholder|blank\.|spacer|transparent|1x1|loading|lazy/i
+
+/**
+ * Resolve lazy-loaded images: promote data-src / data-original / data-lazy-src
+ * (and data-srcset) to real src / srcset when src is missing or a placeholder.
+ * Runs before element removal so Readability and the scorer see real images.
+ */
+export function resolveLazyImages(doc: Document): void {
+  for (const el of doc.querySelectorAll('img, source')) {
+    const isImg = el.tagName.toLowerCase() === 'img'
+    const src = el.getAttribute('src')
+    const placeholder = !src || PLACEHOLDER_SRC_RE.test(src)
+    if (isImg && placeholder) {
+      for (const attr of LAZY_SRC_ATTRS) {
+        const v = el.getAttribute(attr)?.trim()
+        if (v && !v.startsWith('data:')) {
+          el.setAttribute('src', v)
+          break
+        }
+      }
+    }
+    if (!el.getAttribute('srcset') || (isImg && placeholder)) {
+      for (const attr of LAZY_SRCSET_ATTRS) {
+        const v = el.getAttribute(attr)?.trim()
+        if (v) {
+          el.setAttribute('srcset', v)
+          break
+        }
+      }
+    }
+  }
+}
 
 /**
  * Lightweight pre-clean before Readability.
@@ -13,6 +49,9 @@ const log = logger.child('cleaner')
  */
 export function preClean(doc: Document, config?: CleanerConfig): void {
   try {
+    adaptAmpElements(doc)
+    removeConsentBanners(doc)
+    resolveLazyImages(doc)
     const { preCleanSelectors } = buildPipelineConfig(config)
     if (preCleanSelectors.length === 0) return
 

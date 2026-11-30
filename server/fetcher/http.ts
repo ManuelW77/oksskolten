@@ -1,15 +1,34 @@
 import { safeFetch } from './ssrf.js'
 import { fetchViaFlareSolverr } from './flaresolverr.js'
+import { parseRetryAfter } from './hostBackoff.js'
 
 export const USER_AGENT = 'Mozilla/5.0 (compatible; RSSReader/1.0)'
 export const DEFAULT_TIMEOUT = 15_000
 export const DISCOVERY_TIMEOUT = 10_000
 export const PROBE_TIMEOUT = 5_000
 
+export const MAX_HTML_BYTES = 10 * 1024 * 1024
+
+const ARTICLE_HEADERS = {
+  'User-Agent': USER_AGENT,
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'de,en;q=0.8,*;q=0.5',
+}
+
 export interface FetchHtmlResult {
   html: string
   contentType: string
   usedFlareSolverr: boolean
+  /** URL after redirects (the requested URL when unknown) */
+  finalUrl: string
+}
+
+/** Non-2xx response that was not resolved by the browser fallback. */
+export class HttpStatusError extends Error {
+  constructor(public status: number, public retryAfterMs?: number) {
+    super(`HTTP ${status}`)
+    this.name = 'HttpStatusError'
+  }
 }
 
 /**
@@ -72,6 +91,43 @@ export async function decodeResponse(res: Response): Promise<string> {
   }
 }
 
+/** Throw for obviously non-HTML payloads (pdf, images, media, binary downloads). */
+function assertHtmlLike(contentType: string): void {
+  const ct = contentType.split(';')[0].trim().toLowerCase()
+  if (/^(image|audio|video|font)\//.test(ct) || ct === 'application/pdf' || ct === 'application/octet-stream' || ct === 'application/zip') {
+    throw new Error(`Unsupported content type: ${ct}`)
+  }
+}
+
+/**
+ * Decode the response, enforcing MAX_HTML_BYTES while streaming (a missing or
+ * lying Content-Length must not let a huge body into memory).
+ */
+async function decodeLimited(res: Response): Promise<string> {
+  const declared = Number(res.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > MAX_HTML_BYTES) {
+    throw new Error(`Response too large: ${declared} bytes`)
+  }
+  const reader = res.body?.getReader?.()
+  if (!reader) return decodeResponse(res)
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > MAX_HTML_BYTES) {
+      await reader.cancel().catch(() => {})
+      throw new Error(`Response too large: exceeds ${MAX_HTML_BYTES} bytes`)
+    }
+    chunks.push(value)
+  }
+  const buf = new Uint8Array(total)
+  let off = 0
+  for (const c of chunks) { buf.set(c, off); off += c.byteLength }
+  return decodeResponse(new Response(buf, { headers: res.headers }))
+}
+
 /**
  * Fetch HTML from an external URL with safeFetch (SSRF-protected) + FlareSolverr fallback.
  * For internal URLs (e.g. RSS Bridge), use plain fetch() directly instead.
@@ -79,6 +135,8 @@ export async function decodeResponse(res: Response): Promise<string> {
 export async function fetchHtml(url: string, opts?: {
   timeout?: number
   useFlareSolverr?: boolean
+  /** Never fall back to the browser (alternates, extra pages) */
+  noBrowser?: boolean
 }): Promise<FetchHtmlResult> {
   const timeout = opts?.timeout ?? DEFAULT_TIMEOUT
 
@@ -86,35 +144,44 @@ export async function fetchHtml(url: string, opts?: {
   if (opts?.useFlareSolverr) {
     const flare = await fetchViaFlareSolverr(url)
     if (!flare) throw new Error('FlareSolverr failed')
-    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true }
+    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true, finalUrl: flare.url || url }
   }
 
   let res: Response
   try {
     res = await safeFetch(url, {
-      headers: { 'User-Agent': USER_AGENT },
+      headers: ARTICLE_HEADERS,
       signal: AbortSignal.timeout(timeout),
     })
   } catch {
     // Network-level failure (ECONNRESET, DNS, timeout, etc.) — try FlareSolverr
+    if (opts?.noBrowser) throw new Error('Fetch failed')
     const flare = await fetchViaFlareSolverr(url)
     if (!flare) throw new Error('Fetch failed and FlareSolverr unavailable')
-    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true }
+    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true, finalUrl: flare.url || url }
   }
 
   if (!res.ok) {
-    // Only invoke FlareSolverr for responses that look like Cloudflare challenges.
+    // Only invoke the browser for responses that look like bot challenges:
+    // 403/503 always, other non-2xx only with an explicit challenge marker.
     // 404/500/etc. won't be resolved by a browser session — avoid the Chromium overhead.
-    const isCloudflareBlock = res.status === 403 || res.status === 503 || (res.headers?.has('cf-ray') ?? false)
-    if (!isCloudflareBlock) throw new Error(`HTTP ${res.status}`)
+    const h = res.headers
+    const hasChallengeHeader =
+      h?.get('cf-mitigated')?.toLowerCase() === 'challenge' || !!h?.has('x-datadome') || !!h?.has('x-dd-b')
+    const isChallenge = res.status === 403 || res.status === 503 || hasChallengeHeader
+    const retryAfterMs = parseRetryAfter(h?.get('retry-after'))
+    if (!isChallenge || opts?.noBrowser) throw new HttpStatusError(res.status, retryAfterMs)
     const flare = await fetchViaFlareSolverr(url)
-    if (!flare) throw new Error(`HTTP ${res.status}`)
-    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true }
+    if (!flare) throw new HttpStatusError(res.status, retryAfterMs)
+    return { html: flare.body, contentType: flare.contentType, usedFlareSolverr: true, finalUrl: flare.url || url }
   }
 
+  const contentType = res.headers.get('content-type') || ''
+  assertHtmlLike(contentType)
   return {
-    html: await decodeResponse(res),
-    contentType: res.headers.get('content-type') || '',
+    html: await decodeLimited(res),
+    contentType,
     usedFlareSolverr: false,
+    finalUrl: res.url || url,
   }
 }

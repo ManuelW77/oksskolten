@@ -2,10 +2,16 @@ import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Piscina as PiscinaPool } from 'piscina'
 import { JSDOM } from 'jsdom'
-import { fetchHtml } from './http.js'
+import { fetchHtml, DEFAULT_TIMEOUT } from './http.js'
 import { fetchViaFlareSolverr } from './flaresolverr.js'
+import { isConsentRedirect, isConsentWall } from './consent.js'
+import { extractLinkHints, findNextPageUrl, pickAlternates, type LinkHints } from './links.js'
+import { errorMessage, isAnchorUrl } from './util.js'
+import { logger } from '../logger.js'
 import type { CleanerConfig } from '../lib/cleaner/selectors.js'
 import type { ParseHtmlInput, ParseHtmlResult } from './contentWorker.js'
+
+const log = logger.child('content')
 
 // Worker pool for CPU-intensive DOM parsing (jsdom + Readability + Turndown).
 // Runs on separate threads so the main event loop stays responsive for API requests.
@@ -102,19 +108,54 @@ export function hasReliableFullText(fullText: string | null | undefined, isExcer
  * Removes clearly non-content shells before Readability to reduce parse time.
  */
 export function stripHeavyTags(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
+  let out = html
+    // Keep JSON-LD (articleBody extraction in the worker); drop every other script
+    .replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, (m, attrs: string) =>
+      /\btype\s*=\s*["']?\s*application\/ld\+json/i.test(attrs) ? m : '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
     .replace(/<svg[\s\S]*?<\/svg>/gi, '')
+    // Lazy-load fallback: <img placeholder><noscript><img real></noscript> -> <img real>
+    .replace(/<img\b[^>]*>\s*<noscript>\s*(<img\b[^>]*>)\s*<\/noscript>/gi, '$1')
     .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
     .replace(/<nav[\s\S]*?<\/nav>/gi, '')
-    .replace(/<header[\s\S]*?<\/header>/gi, '')
+  out = stripHeadersOutsideArticles(out)
+  return out
     .replace(/<footer[\s\S]*?<\/footer>/gi, '')
     .replace(/<aside[\s\S]*?<\/aside>/gi, '')
     .replace(/<dialog[\s\S]*?<\/dialog>/gi, '')
-    .replace(/<form[\s\S]*?<\/form>/gi, '')
+    // ASP.NET-style sites wrap the whole page in one <form>: unwrap when it holds real content
+    .replace(/<form\b[\s\S]*?<\/form>/gi, m =>
+      /<(?:p|article|main)\b/i.test(m) ? m.replace(/<\/?form\b[^>]*>/gi, '') : '')
     .replace(/<template[\s\S]*?<\/template>/gi, '')
     .replace(/<canvas[\s\S]*?<\/canvas>/gi, '')
+}
+
+/**
+ * Remove <header> blocks except those inside an <article> (lead/hero image,
+ * byline). Single linear pass over the article/header tags.
+ */
+function stripHeadersOutsideArticles(html: string): string {
+  const tagRe = /<(\/?)(article|header)\b[^>]*>/gi
+  const closeRe = /<\/header\s*>/gi
+  let depth = 0
+  let last = 0
+  let out = ''
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(html))) {
+    const closing = m[1] === '/'
+    if (m[2].toLowerCase() === 'article') {
+      depth = closing ? Math.max(0, depth - 1) : depth + 1
+    } else if (!closing && depth === 0) {
+      closeRe.lastIndex = tagRe.lastIndex
+      const c = closeRe.exec(html)
+      // An unclosed <header> must not swallow the rest of the page
+      if (!c) break
+      out += html.slice(last, m.index)
+      last = closeRe.lastIndex
+      tagRe.lastIndex = last
+    }
+  }
+  return out + html.slice(last)
 }
 
 function isHeading(el: Element): el is HTMLElement {
@@ -194,40 +235,224 @@ ${fragmentHtml}
 export interface FetchFullTextOptions {
   cleanerConfig?: CleanerConfig
   requiresJsChallenge?: boolean
+  /** Total time budget for the optional stages (alternates, browser retry, extra pages). */
+  budgetMs?: number
+  /** Injectable clock (tests). */
+  now?: () => number
 }
 
-export async function fetchFullText(articleUrl: string, options?: FetchFullTextOptions): Promise<ParseHtmlResult> {
+export interface FullTextResult extends ParseHtmlResult {
+  /** Number of pages merged into fullText (1 for single-page articles) */
+  pages: number
+  /** The extracted content is a cookie-consent wall / bot-block page, not an article */
+  wall: 'consent' | 'bot' | null
+}
+
+/**
+ * Time budget for everything after the first page is parsed. The mandatory
+ * first fetch+parse is at most ~125 s (15 s HTTP + 65 s browser fallback +
+ * 45 s parse), so one article stays within ~150 s plus FlareSolverr queueing.
+ */
+export const ARTICLE_BUDGET_MS = 150_000
+/** Time budget for following extra pages of a multi-page article. */
+export const PAGES_BUDGET_MS = 60_000
+export const MAX_ARTICLE_PAGES = 10
+/** FlareSolverr aborts after 65 s: only start it when that still fits the budget. */
+const BROWSER_MIN_BUDGET_MS = 70_000
+const MIN_STAGE_BUDGET_MS = 8_000
+const MAX_ALTERNATES = 2
+const BROWSER_WAIT_SELECTOR = 'article, main, [role="main"], .post-content, .entry-content'
+
+const normText = (t: string): string => t.replace(/\s+/g, ' ').trim()
+
+/** One parsed fetch of one URL (page 1, browser render, alternate or extra page). */
+interface Attempt {
+  result: ParseHtmlResult | null
+  error: unknown
+  len: number
+  wall: 'consent' | 'bot' | null
+  adequate: boolean
+  hints: LinkHints
+  /** URL after redirects; base for relative links and pager detection */
+  url: string
+  viaBrowser: boolean
+  kind: 'page' | 'alternate'
+}
+
+async function parseAttempt(
+  html: string,
+  finalUrl: string,
+  anchorUrl: string,
+  cleanerConfig: CleanerConfig | undefined,
+  viaBrowser: boolean,
+  kind: Attempt['kind'],
+  timeoutMs: number,
+): Promise<Attempt> {
+  // Link discovery must see the raw html: stripHeavyTags drops <nav>/<footer> where pagers live
+  const hints = extractLinkHints(html, finalUrl)
+  const consentHost = isConsentRedirect(anchorUrl, finalUrl)
+  const cleaned = stripHeavyTags(extractAnchoredContentHtml(html, anchorUrl))
+  let result: ParseHtmlResult | null = null
+  let error: unknown = null
+  try {
+    result = await runWithTimeout({ html: cleaned, articleUrl: finalUrl, cleanerConfig }, timeoutMs)
+  } catch (err) {
+    error = err
+  }
+  const len = result ? normText(result.fullText).length : 0
+  let wall: Attempt['wall'] = null
+  if (consentHost) wall = 'consent'
+  else if (result) {
+    // A banner that was removed and left (almost) nothing behind: the page was just the wall
+    if (isConsentWall(result.fullText) || (result.hadConsentBanner && len < MIN_EXTRACTED_LENGTH)) wall = 'consent'
+    else if (isBotBlockPage(result.fullText)) wall = 'bot'
+  }
+  const adequate = !!result && !wall && len >= MIN_EXTRACTED_LENGTH && !isGarbageExtraction(result.fullText)
+  return { result, error, len, wall, adequate, hints, url: finalUrl, viaBrowser, kind }
+}
+
+/** adequate > non-wall > wall; ties broken by length. */
+function rank(a: Attempt): number {
+  return a.adequate ? 3 : a.wall ? 1 : 2
+}
+function isBetter(a: Attempt, than: Attempt): boolean {
+  if (!a.result) return false
+  return rank(a) !== rank(than) ? rank(a) > rank(than) : a.len > than.len
+}
+
+function paragraphs(text: string): string[] {
+  return text.split(/\n{2,}/).map(p => normText(p).toLowerCase()).filter(p => p.length >= 40)
+}
+
+/** Fraction of the page's substantial paragraphs that were already collected. */
+function overlapRatio(text: string, collected: Set<string>): number {
+  const ps = paragraphs(text)
+  if (ps.length === 0) return 0
+  return ps.filter(p => collected.has(p)).length / ps.length
+}
+
+/** Drop a leading heading that repeats the article title. */
+function stripRepeatedTitle(text: string, titles: string[]): string {
+  const lines = text.split('\n')
+  const i = lines.findIndex(l => l.trim() !== '')
+  if (i < 0) return text
+  const m = lines[i].match(/^#{1,6}\s+(.*?)\s*#*\s*$/)
+  if (m && titles.includes(normText(m[1]).toLowerCase())) lines.splice(i, 1)
+  return lines.join('\n').replace(/^\s+/, '')
+}
+
+function firstHeading(text: string): string | null {
+  const m = text.match(/^#{1,6}\s+(.*?)\s*#*\s*$/m)
+  return m ? normText(m[1]).toLowerCase() : null
+}
+
+export async function fetchFullText(articleUrl: string, options?: FetchFullTextOptions): Promise<FullTextResult> {
   const cleanerConfig = options?.cleanerConfig
   const requiresJsChallenge = options?.requiresJsChallenge ?? false
+  const now = options?.now ?? Date.now
+  const deadline = now() + (options?.budgetMs ?? ARTICLE_BUDGET_MS)
+  const left = (): number => deadline - now()
+  const parseTimeout = (): number => Math.max(3_000, Math.min(WORKER_TIMEOUT_MS, left()))
+  const isAnchorLink = isAnchorUrl(articleUrl)
 
-  // Step 1: Fetch HTML (async I/O, non-blocking — stays on main thread)
-  const { html } = await fetchHtml(articleUrl, { useFlareSolverr: requiresJsChallenge })
-  const extractedHtml = extractAnchoredContentHtml(html, articleUrl)
-  const cleanedHtml = stripHeavyTags(extractedHtml)
+  // Step 1: Fetch HTML (async I/O, non-blocking — stays on main thread) and parse in the worker
+  const first = await fetchHtml(articleUrl, { useFlareSolverr: requiresJsChallenge })
+  const firstAttempt = await parseAttempt(first.html, first.finalUrl || articleUrl, articleUrl, cleanerConfig, first.usedFlareSolverr, 'page', WORKER_TIMEOUT_MS)
+  let best = firstAttempt
 
-  // Step 2: Parse HTML in worker thread (CPU-intensive, off main thread)
-  const input: ParseHtmlInput = { html: cleanedHtml, articleUrl, cleanerConfig }
-  const result = await runWithTimeout(input, WORKER_TIMEOUT_MS)
-
-  // Step 3: FlareSolverr fallback if extracted text is too short or looks like garbage
-  const extractedLen = result.fullText.replace(/\s+/g, ' ').trim().length
-  const needsRetry = extractedLen < MIN_EXTRACTED_LENGTH || isGarbageExtraction(result.fullText)
-  if (needsRetry && !requiresJsChallenge) {
-    const flare = await fetchViaFlareSolverr(articleUrl, {
-      waitForSelector: 'article, main, [role="main"], .post-content, .entry-content',
-    })
-    if (flare) {
-      const flareHtml = stripHeavyTags(extractAnchoredContentHtml(flare.body, articleUrl))
-      const flareInput: ParseHtmlInput = { html: flareHtml, articleUrl, cleanerConfig }
-      const flareResult = await runWithTimeout(flareInput, WORKER_TIMEOUT_MS)
-      const flareLen = flareResult.fullText.replace(/\s+/g, ' ').trim().length
-      if (flareLen > extractedLen) {
-        return flareResult
+  // Step 2: only when the result is inadequate (too short, garbage, bot block, consent wall)
+  // try cheaper plain-HTTP alternates first, then the browser.
+  const triedAlternates = new Set<string>()
+  const tryAlternates = async (hints: LinkHints): Promise<void> => {
+    if (isAnchorLink) return
+    for (const alt of pickAlternates(articleUrl, hints, triedAlternates, MAX_ALTERNATES - triedAlternates.size)) {
+      triedAlternates.add(alt)
+      if (left() < MIN_STAGE_BUDGET_MS) return
+      try {
+        const page = await fetchHtml(alt, { timeout: Math.min(DEFAULT_TIMEOUT, left()), noBrowser: true })
+        const altUrl = page.finalUrl || alt
+        const att = await parseAttempt(page.html, altUrl, altUrl, cleanerConfig, false, 'alternate', parseTimeout())
+        // Accept only when clearly longer and not itself a wall
+        if (att.adequate && att.len > best.len * 1.5 && att.len - best.len >= 150) {
+          log.info({ articleUrl, alternate: alt, prevLen: best.len, newLen: att.len }, 'using AMP/print alternate')
+          best = att
+          return
+        }
+      } catch (err) {
+        log.debug({ articleUrl, alternate: alt, err: errorMessage(err) }, 'alternate fetch failed')
       }
     }
   }
 
-  return result
+  if (!best.adequate) await tryAlternates(best.hints)
+
+  if (!best.adequate && !requiresJsChallenge && left() >= BROWSER_MIN_BUDGET_MS) {
+    const flare = await fetchViaFlareSolverr(articleUrl, { waitForSelector: BROWSER_WAIT_SELECTOR })
+    if (flare) {
+      const att = await parseAttempt(flare.body, flare.url || articleUrl, articleUrl, cleanerConfig, true, 'page', parseTimeout())
+      if (isBetter(att, best)) best = att
+      // The rendered DOM may reveal an alternate the static HTML lacked
+      if (!best.adequate) await tryAlternates(att.hints)
+    }
+  }
+
+  if (!best.result) throw best.error ?? firstAttempt.error ?? new Error('Readability: could not extract article')
+  const bestResult = best.result
+
+  // Step 3: multi-page articles. Not for anchor-link documents, JSON-LD bodies
+  // (already the whole article) or alternates (AMP is single-page).
+  let fullText = bestResult.fullText
+  let pages = 1
+  if (best.adequate && !isAnchorLink && !bestResult.fromJsonLd && best.kind === 'page') {
+    const pageDeadline = Math.min(deadline, now() + PAGES_BUDGET_MS)
+    const seen = new Set<string>([articleUrl, best.url])
+    const collected = new Set(paragraphs(fullText))
+    const titles = [firstHeading(fullText), bestResult.title ? normText(bestResult.title).toLowerCase() : null]
+      .filter((t): t is string => !!t)
+    const useBrowser = best.viaBrowser || requiresJsChallenge
+    const parts = [fullText]
+    let cur = best.url
+    let hints = best.hints
+    while (pages < MAX_ARTICLE_PAGES) {
+      const next = findNextPageUrl(cur, hints, seen)
+      if (!next) break
+      seen.add(next)
+      const remaining = pageDeadline - now()
+      if (remaining < MIN_STAGE_BUDGET_MS) break
+      try {
+        // Same SSRF-protected path as page 1; no per-host slot is taken here (the caller holds it)
+        const page = await fetchHtml(next, {
+          timeout: Math.min(DEFAULT_TIMEOUT, remaining),
+          ...(useBrowser ? { useFlareSolverr: true } : { noBrowser: true }),
+        })
+        const pageUrl = page.finalUrl || next
+        // Unknown pages that redirect back to an already collected page end the chain
+        if (pageUrl !== next && seen.has(pageUrl)) break
+        seen.add(pageUrl)
+        const att = await parseAttempt(page.html, pageUrl, pageUrl, cleanerConfig, useBrowser, 'page',
+          Math.max(3_000, Math.min(WORKER_TIMEOUT_MS, pageDeadline - now())))
+        if (att.wall || !att.result) break
+        const cont = stripRepeatedTitle(att.result.fullText, titles)
+        // Empty or mostly identical to what we have (sites that serve page 1 for unknown pages)
+        if (normText(cont).length < 40 || overlapRatio(cont, collected) >= 0.6) break
+        parts.push(cont)
+        for (const p of paragraphs(cont)) collected.add(p)
+        pages++
+        cur = pageUrl
+        hints = att.hints
+      } catch (err) {
+        // A failing later page keeps what we already have
+        log.debug({ articleUrl, next, err: errorMessage(err) }, 'extra page fetch failed, keeping collected pages')
+        break
+      }
+    }
+    if (pages > 1) {
+      fullText = parts.join('\n\n')
+      log.info({ articleUrl, pages }, 'merged multi-page article')
+    }
+  }
+
+  return { ...bestResult, fullText, pages, wall: best.wall }
 }
 
 /**
@@ -265,20 +490,41 @@ function isGarbageExtraction(text: string): boolean {
   return false
 }
 
+/** Phrases that only count as a bot block on short texts (they occur in legitimate articles). */
+const SOFT_BLOCK_PHRASES = [
+  'checking your browser',
+  'enable javascript and cookies',
+  'just a moment',
+  'attention required',
+  'access denied',
+  'verify you are human',
+  // DataDome interstitial
+  'please enable js and disable any ad blocker',
+  'unusual traffic',
+  'captcha',
+  'datadome',
+  'zugriff verweigert',
+  'zugriff auf diese seite wurde',
+  'bitte bestätigen sie, dass sie ein mensch sind',
+  'bitte aktivieren sie javascript',
+  'wir haben ungewöhnlichen datenverkehr',
+  'sind sie ein roboter',
+]
+/** Distinctive phrases that mark a block page regardless of length. */
+const HARD_BLOCK_PHRASES = [
+  'your submission has been received',
+  'something went wrong while submitting',
+  'please verify you are a human',
+  'captcha-delivery.com',
+]
+const SOFT_BLOCK_MAX_LENGTH = 1500
+
 /** Detect bot-block / form-submission pages that Readability mistakenly extracts. */
 export function isBotBlockPage(text: string): boolean {
   const lower = text.toLowerCase()
-  const patterns = [
-    'your submission has been received',
-    'something went wrong while submitting',
-    'please verify you are a human',
-    'checking your browser',
-    'enable javascript and cookies',
-    'just a moment',
-    'attention required',
-    'access denied',
-  ]
-  return patterns.some(p => lower.includes(p))
+  if (HARD_BLOCK_PHRASES.some(p => lower.includes(p))) return true
+  if (lower.replace(/\s+/g, ' ').trim().length >= SOFT_BLOCK_MAX_LENGTH) return false
+  return SOFT_BLOCK_PHRASES.some(p => lower.includes(p))
 }
 
 // Re-export markdown utilities so existing import sites don't break.

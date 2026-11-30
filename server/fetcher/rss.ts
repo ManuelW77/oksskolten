@@ -52,10 +52,20 @@ export class RateLimitError extends Error {
   }
 }
 
-function throwIfRateLimited(res: Response): void {
+/**
+ * 429 is always a rate limit. 503 may be a Cloudflare challenge, so callers try
+ * the browser fallback first and rethrow via this error if that fails.
+ */
+function rateLimitedError(res: Response): RateLimitError | null {
   if (res.status === 429 || res.status === 503) {
-    throw new RateLimitError(res.status, res.headers.get('retry-after'))
+    return new RateLimitError(res.status, res.headers.get('retry-after'))
   }
+  return null
+}
+
+function throwIfRateLimited(res: Response): void {
+  // 429 never benefits from a browser session; 503 is handled by the caller
+  if (res.status === 429) throw rateLimitedError(res)!
 }
 
 const RSS_BRIDGE_URL = process.env.RSS_BRIDGE_URL
@@ -166,12 +176,17 @@ export async function fetchAndParseRss(feed: Feed, opts?: { skipCache?: boolean 
 
       if (!res.ok) {
         throwIfRateLimited(res)
+        const rateLimited = rateLimitedError(res)
         if (isCssBridge) {
-          const items = cleanItems(assignCssBridgePseudoDates(await fetchCssSelectorViaFlareSolverr(rssUrl), rssUrl))
-          return { items, notModified: false, etag: responseEtag, lastModified: responseLastModified, contentHash: null, httpCacheSeconds: null, rssTtlSeconds: null }
+          try {
+            const items = cleanItems(assignCssBridgePseudoDates(await fetchCssSelectorViaFlareSolverr(rssUrl), rssUrl))
+            return { items, notModified: false, etag: responseEtag, lastModified: responseLastModified, contentHash: null, httpCacheSeconds: null, rssTtlSeconds: null }
+          } catch (flareErr) {
+            throw rateLimited ?? flareErr
+          }
         }
         const flare = await fetchViaFlareSolverr(rssUrl)
-        if (!flare) throw new Error(`HTTP ${res.status}`)
+        if (!flare) throw rateLimited ?? new Error(`HTTP ${res.status}`)
         xml = extractRssFromFlareSolverr(flare.body)
       } else {
         xml = await decodeResponse(res)
@@ -182,6 +197,7 @@ export async function fetchAndParseRss(feed: Feed, opts?: { skipCache?: boolean 
       if (!skipCache && feed.etag) headers['If-None-Match'] = feed.etag
       if (!skipCache && feed.last_modified) headers['If-Modified-Since'] = feed.last_modified
 
+      let flareTried = false
       try {
         const res = await safeFetch(rssUrl, {
           headers,
@@ -198,14 +214,20 @@ export async function fetchAndParseRss(feed: Feed, opts?: { skipCache?: boolean 
 
         if (!res.ok) {
           throwIfRateLimited(res)
-          // Non-200: try FlareSolverr fallback (no conditional request support)
+          // Non-200: try FlareSolverr fallback (no conditional request support).
+          // A 503 that the browser cannot resolve is reported as a rate limit.
+          flareTried = true
           const flare = await fetchViaFlareSolverr(rssUrl)
-          if (!flare) throw new Error(`HTTP ${res.status}`)
+          if (!flare) throw rateLimitedError(res) ?? new Error(`HTTP ${res.status}`)
           xml = extractRssFromFlareSolverr(flare.body)
         } else {
           xml = await decodeResponse(res)
         }
       } catch (err) {
+        // Rate limits (429, unresolved 503) must reach the scheduler, not the browser fallback
+        if (err instanceof RateLimitError) throw err
+        // The browser already failed for this response; don't repeat it
+        if (flareTried && !isCssBridge) throw err
         if (isCssBridge) {
           const items = cleanItems(assignCssBridgePseudoDates(await fetchCssSelectorViaFlareSolverr(rssUrl), rssUrl))
           return { items, notModified: false, etag: null, lastModified: null, contentHash: null, httpCacheSeconds: null, rssTtlSeconds: null }

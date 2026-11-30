@@ -55,6 +55,8 @@ export async function safeFetch(url: string, init?: RequestInit): Promise<Respon
       await assertSafeUrl(currentUrl)
       continue
     }
+    // Response.url is empty for manually followed redirects: expose where we ended up
+    try { Object.defineProperty(res, 'url', { value: currentUrl, configurable: true }) } catch { /* readonly mock */ }
     return res
   }
   throw new Error(`Too many redirects (max ${MAX_REDIRECTS})`)

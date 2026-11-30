@@ -169,6 +169,12 @@ let activeFetchPromise: Promise<void> | null = null
 
 const CRON_SCHEDULE = process.env.CRON_SCHEDULE || '*/5 * * * *'
 cronTasks.push(cron.schedule(CRON_SCHEDULE, async () => {
+  // Skip this tick while the previous run is still active (all network calls
+  // carry timeouts, so a run cannot hang forever and block the schedule).
+  if (activeFetchPromise) {
+    log.warn('[cron] Previous feed fetch still running, skipping this tick')
+    return
+  }
   log.info('[cron] Feed fetch triggered')
   const p = (async () => {
     try {
@@ -178,8 +184,11 @@ cronTasks.push(cron.schedule(CRON_SCHEDULE, async () => {
     }
   })()
   activeFetchPromise = p
-  await p
-  activeFetchPromise = null
+  try {
+    await p
+  } finally {
+    activeFetchPromise = null
+  }
 }))
 
 // --- Score recalculation ---

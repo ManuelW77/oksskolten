@@ -264,3 +264,20 @@ describe('fetchViaFlareSolverr', () => {
     expect(callCount).toBe(1)
   })
 })
+
+describe('fetchViaFlareSolverr cache policy', () => {
+  it('does not cache failed results', async () => {
+    let callCount = 0
+    mockFetch.mockImplementation(async () => {
+      callCount++
+      if (callCount === 1) return { ok: false, status: 500 }
+      return { ok: true, json: async () => ({ status: 'ok', solution: { url: 'u', status: 200, response: 'body', headers: {} } }) }
+    })
+    const { fetchViaFlareSolverr } = await import('./flaresolverr.js')
+    const url = 'https://unique-failure-cache.com'
+    expect(await fetchViaFlareSolverr(url)).toBeNull()
+    await new Promise(r => setTimeout(r, 0))
+    expect(await fetchViaFlareSolverr(url)).not.toBeNull()
+    expect(callCount).toBe(2)
+  })
+})

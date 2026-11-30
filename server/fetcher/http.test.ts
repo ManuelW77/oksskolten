@@ -67,7 +67,7 @@ describe('fetchHtml', () => {
     expect(mockSafeFetch).toHaveBeenCalledWith(
       'https://example.com',
       expect.objectContaining({
-        headers: { 'User-Agent': USER_AGENT },
+        headers: expect.objectContaining({ 'User-Agent': USER_AGENT }),
       }),
     )
   })
@@ -212,5 +212,67 @@ describe('decodeResponse', () => {
     const buf = new TextEncoder().encode('plain text')
     const res = fakeResponse(buf)
     expect(await decodeResponse(res)).toBe('plain text')
+  })
+})
+
+describe('fetchHtml — challenge detection, headers, limits', () => {
+  const htmlRes = (over: Record<string, unknown> = {}) => ({
+    ok: true, status: 200,
+    text: async () => '<html>ok</html>',
+    headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+    ...over,
+  })
+
+  it('does not start a browser for a Cloudflare-hosted 404 (cf-ray only)', async () => {
+    mockSafeFetch.mockResolvedValue({ ok: false, status: 404, headers: new Headers({ 'cf-ray': 'abc' }) })
+    await expect(fetchHtml('https://example.com')).rejects.toThrow('HTTP 404')
+    expect(mockFetchViaFlareSolverr).not.toHaveBeenCalled()
+  })
+
+  it('starts a browser for other statuses only with a challenge header', async () => {
+    mockFetchViaFlareSolverr.mockResolvedValue({ body: '<html>x</html>', contentType: 'text/html', url: 'u' })
+    mockSafeFetch.mockResolvedValue({ ok: false, status: 401, headers: new Headers({ 'cf-mitigated': 'challenge' }) })
+    expect((await fetchHtml('https://example.com')).usedFlareSolverr).toBe(true)
+    mockFetchViaFlareSolverr.mockClear()
+    mockSafeFetch.mockResolvedValue({ ok: false, status: 429, headers: new Headers({ 'x-datadome': 'protected' }) })
+    expect((await fetchHtml('https://example.com')).usedFlareSolverr).toBe(true)
+  })
+
+  it('sends Accept and Accept-Language headers', async () => {
+    mockSafeFetch.mockResolvedValue(htmlRes())
+    await fetchHtml('https://example.com')
+    const headers = mockSafeFetch.mock.calls[0][1].headers
+    expect(headers['Accept']).toContain('text/html')
+    expect(headers['Accept-Language']).toBe('de,en;q=0.8,*;q=0.5')
+    expect(headers['User-Agent']).toBe(USER_AGENT)
+  })
+
+  it('rejects non-HTML content types', async () => {
+    mockSafeFetch.mockResolvedValue(htmlRes({ headers: new Headers({ 'content-type': 'application/pdf' }) }))
+    await expect(fetchHtml('https://example.com/a.pdf')).rejects.toThrow('Unsupported content type')
+  })
+
+  it('rejects an oversized Content-Length', async () => {
+    mockSafeFetch.mockResolvedValue(htmlRes({
+      headers: new Headers({ 'content-type': 'text/html', 'content-length': String(11 * 1024 * 1024) }),
+    }))
+    await expect(fetchHtml('https://example.com')).rejects.toThrow('too large')
+  })
+
+  it('aborts a streamed body that exceeds the cap without Content-Length', async () => {
+    const chunk = new Uint8Array(1024 * 1024)
+    let sent = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) { if (sent++ < 20) controller.enqueue(chunk); else controller.close() },
+    })
+    mockSafeFetch.mockResolvedValue(htmlRes({ body, headers: new Headers({ 'content-type': 'text/html' }) }))
+    await expect(fetchHtml('https://example.com')).rejects.toThrow('too large')
+    expect(sent).toBeLessThan(15)
+  })
+
+  it('decodes a streamed body within the cap', async () => {
+    const body = new Response('<html>stream</html>').body
+    mockSafeFetch.mockResolvedValue(htmlRes({ body, headers: new Headers({ 'content-type': 'text/html' }) }))
+    expect((await fetchHtml('https://example.com')).html).toBe('<html>stream</html>')
   })
 })

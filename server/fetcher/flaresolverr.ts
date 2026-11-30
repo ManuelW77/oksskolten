@@ -56,7 +56,8 @@ function getHeaderValue(
 }
 
 // --- Inflight cache: deduplicates concurrent requests to the same URL ---
-const CACHE_TTL = 5 * 60_000 // 5 minutes
+const CACHE_TTL = 5 * 60_000 // 5 minutes (successful results only)
+const CACHE_MAX_ENTRIES = 50
 
 interface CacheEntry {
   promise: Promise<FlareSolverrResult | null>
@@ -88,6 +89,17 @@ export async function fetchViaFlareSolverr(url: string, options?: FlareSolverrOp
 
   const promise = flaresolverrSemaphore.run(() => doFetch(url, options))
   cache.set(cacheKey, { promise, expires: Date.now() + CACHE_TTL })
+  // Bound memory: results hold full page bodies. Map iteration is insertion order.
+  while (cache.size > CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) break
+    cache.delete(oldest)
+  }
+  // Failures are shared only while in flight; drop them so a retry can try again.
+  void promise.then(
+    result => { if (!result && cache.get(cacheKey)?.promise === promise) cache.delete(cacheKey) },
+    () => { if (cache.get(cacheKey)?.promise === promise) cache.delete(cacheKey) },
+  )
   return promise
 }
 

@@ -202,3 +202,17 @@ describe('preClean', () => {
     }
   })
 })
+
+describe('preClean — lazy images', () => {
+  it('promotes data-src / data-srcset over placeholder src', () => {
+    const doc = new JSDOM(
+      '<body><img src="data:image/gif;base64,R0lG" data-src="/real.jpg"><img data-original="/orig.jpg"><picture><source data-srcset="/a.jpg 1x"><img src="x.jpg"></picture></body>',
+      { url: 'https://example.com/' },
+    ).window.document
+    preClean(doc)
+    const imgs = doc.querySelectorAll('img')
+    expect(imgs[0].getAttribute('src')).toBe('/real.jpg')
+    expect(imgs[1].getAttribute('src')).toBe('/orig.jpg')
+    expect(doc.querySelector('source')!.getAttribute('srcset')).toBe('/a.jpg 1x')
+  })
+})

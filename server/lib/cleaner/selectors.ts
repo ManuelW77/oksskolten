@@ -69,8 +69,8 @@ export const POST_CLEAN_SELECTORS: string[] = [
   '[id="comments" i]',
   '[id="comment" i]',
 
-  // Navigation / header
-  'header',
+  // Navigation / header (keep headers carrying the lead/hero image)
+  'header:not(:has(img, picture))',
   '.header:not(.banner)',
   '#header',
   '#Header',
