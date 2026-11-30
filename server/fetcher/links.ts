@@ -16,7 +16,8 @@ export interface LinkHints {
 
 const MAX_ANCHORS = 400
 const MAX_REL_NEXT = 10
-const TAG_RE = /<(a|link)\b([^>]*)>/gi
+// Bounded attribute run: stays linear on hostile markup (many unclosed tags)
+const TAG_RE = /<(a|link)\b([^<>]{0,2000})>/gi
 const ATTR_RE = /([a-zA-Z_:][\w:.-]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g
 
 function parseAttrs(raw: string): Record<string, string> {
@@ -92,6 +93,7 @@ const PAGE_QUERY_KEYS = new Set(['page', 'seite', 'pg', 'paged'])
 const MAX_PATH_PAGE = 50
 
 interface PageKey {
+  /** Full origin (scheme, host, port) */
   host: string
   /** Path with the page marker removed, no trailing slash, lower-cased */
   base: string
@@ -143,7 +145,7 @@ export function pageKey(url: string): PageKey | null {
   }
   rest.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   return {
-    host: u.hostname.toLowerCase(),
+    host: u.origin,
     base: path.toLowerCase(),
     query: new URLSearchParams(rest).toString(),
     page,

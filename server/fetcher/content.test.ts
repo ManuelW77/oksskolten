@@ -587,3 +587,14 @@ describe('isBotBlockPage — length gating and new phrases', () => {
     expect(isBotBlockPage('Please complete the CAPTCHA to continue')).toBe(true)
   })
 })
+
+describe('stripHeavyTags on hostile input', () => {
+  it.each([
+    '<script ', '<nav ', '<form ', '<header ', '<article ', '<img ', '<img ><noscript>', '</nav ', '<form>', '<header>',
+  ])('stays fast for a flood of unclosed %j', (chunk) => {
+    const html = chunk.repeat(200_000)
+    const start = performance.now()
+    stripHeavyTags(html)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+})

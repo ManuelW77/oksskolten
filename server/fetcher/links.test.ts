@@ -108,3 +108,16 @@ describe('alternates', () => {
     expect(pickAlternates(a, hints, new Set(['https://www.example.com/amp/a']), 2)).toEqual(['https://www.example.com/print/a'])
   })
 })
+
+describe('extractLinkHints on hostile input', () => {
+  it.each(['<a ', '<link ', '<a href='])('stays fast for a flood of %j', (chunk) => {
+    const start = performance.now()
+    extractLinkHints(chunk.repeat(200_000), 'https://example.com/a')
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+})
+
+it('requires the same origin for the next page', () => {
+  expect(isNextPageOf('https://e.com/a', 'https://e.com:8080/a?page=2')).toBe(false)
+  expect(isNextPageOf('https://e.com/a', 'https://e.com/a?page=2')).toBe(true)
+})

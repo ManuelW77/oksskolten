@@ -1,4 +1,5 @@
 import { Semaphore } from './util.js'
+import { assertSafeUrl } from './ssrf.js'
 import { logger } from '../logger.js'
 
 const log = logger.child('flaresolverr')
@@ -105,6 +106,9 @@ export async function fetchViaFlareSolverr(url: string, options?: FlareSolverrOp
 
 async function doFetch(url: string, options?: FlareSolverrOptions): Promise<FlareSolverrResult | null> {
   try {
+    // The browser service sits inside our network and callers fall back to it
+    // when safeFetch throws, so it needs its own SSRF check.
+    await assertSafeUrl(url)
     const payload: Record<string, unknown> = { cmd: 'request.get', url, maxTimeout: FLARESOLVERR_MAX_TIMEOUT }
     if (options?.waitForSelector) {
       payload.waitForSelector = options.waitForSelector
@@ -121,6 +125,8 @@ async function doFetch(url: string, options?: FlareSolverrOptions): Promise<Flar
     }
     const data = await res.json() as FlareSolverrResponse
     if (data.solution?.status === 200 && data.solution.response) {
+      // The browser follows redirects itself: discard anything that ended up internal
+      if (data.solution.url) await assertSafeUrl(data.solution.url)
       let body = data.solution.response
       // Chromium renders XML feeds as HTML with an XML viewer —
       // extract the raw XML from the embedded source element

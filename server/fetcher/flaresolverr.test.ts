@@ -4,6 +4,9 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 const mockFetch = vi.fn()
 vi.stubGlobal('fetch', mockFetch)
 
+// Real DNS would make these tests slow and flaky; IP literals are still checked for real
+vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => ({ address: '93.184.216.34' })) }))
+
 // Reset module between tests to clear internal cache
 beforeEach(() => {
   vi.clearAllMocks()
@@ -271,7 +274,7 @@ describe('fetchViaFlareSolverr cache policy', () => {
     mockFetch.mockImplementation(async () => {
       callCount++
       if (callCount === 1) return { ok: false, status: 500 }
-      return { ok: true, json: async () => ({ status: 'ok', solution: { url: 'u', status: 200, response: 'body', headers: {} } }) }
+      return { ok: true, json: async () => ({ status: 'ok', solution: { url: 'https://unique-failure-cache.com/', status: 200, response: 'body', headers: {} } }) }
     })
     const { fetchViaFlareSolverr } = await import('./flaresolverr.js')
     const url = 'https://unique-failure-cache.com'
@@ -279,5 +282,22 @@ describe('fetchViaFlareSolverr cache policy', () => {
     await new Promise(r => setTimeout(r, 0))
     expect(await fetchViaFlareSolverr(url)).not.toBeNull()
     expect(callCount).toBe(2)
+  })
+})
+
+describe('fetchViaFlareSolverr SSRF protection', () => {
+  it('never sends an internal URL to the browser', async () => {
+    const { fetchViaFlareSolverr } = await import('./flaresolverr.js')
+    expect(await fetchViaFlareSolverr('http://127.0.0.1:3000/api')).toBeNull()
+    expect(mockFetch).not.toHaveBeenCalled()
+  })
+
+  it('discards a result that was redirected to an internal host', async () => {
+    mockFetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ status: 'ok', solution: { url: 'http://192.168.1.1/', status: 200, response: '<html>x</html>', headers: {} } }),
+    })
+    const { fetchViaFlareSolverr } = await import('./flaresolverr.js')
+    expect(await fetchViaFlareSolverr('https://redirects-inside.example.com/')).toBeNull()
   })
 })

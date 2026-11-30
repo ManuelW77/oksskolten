@@ -108,26 +108,46 @@ export function hasReliableFullText(fullText: string | null | undefined, isExcer
  * Removes clearly non-content shells before Readability to reduce parse time.
  */
 export function stripHeavyTags(html: string): string {
-  let out = html
-    // Keep JSON-LD (articleBody extraction in the worker); drop every other script
-    .replace(/<script\b([^>]*)>[\s\S]*?<\/script>/gi, (m, attrs: string) =>
-      /\btype\s*=\s*["']?\s*application\/ld\+json/i.test(attrs) ? m : '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<svg[\s\S]*?<\/svg>/gi, '')
-    // Lazy-load fallback: <img placeholder><noscript><img real></noscript> -> <img real>
-    .replace(/<img\b[^>]*>\s*<noscript>\s*(<img\b[^>]*>)\s*<\/noscript>/gi, '$1')
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
-    .replace(/<nav[\s\S]*?<\/nav>/gi, '')
+  // Keep JSON-LD (articleBody extraction in the worker); drop every other script
+  let out = replaceElements(html, 'script', m =>
+    /\btype\s*=\s*["']?\s*application\/ld\+json/i.test(m.slice(0, m.indexOf('>'))) ? m : '')
+  out = replaceElements(out, 'style', () => '')
+  out = replaceElements(out, 'svg', () => '')
+  // Lazy-load fallback: <img placeholder><noscript><img real></noscript> -> <img real>
+  out = out.replace(/<img\b[^<>]{0,4000}>\s{0,200}<noscript>\s{0,200}(<img\b[^<>]{0,4000}>)\s{0,200}<\/noscript>/gi, '$1')
+  out = replaceElements(out, 'noscript', () => '')
+  out = replaceElements(out, 'nav', () => '')
   out = stripHeadersOutsideArticles(out)
-  return out
-    .replace(/<footer[\s\S]*?<\/footer>/gi, '')
-    .replace(/<aside[\s\S]*?<\/aside>/gi, '')
-    .replace(/<dialog[\s\S]*?<\/dialog>/gi, '')
-    // ASP.NET-style sites wrap the whole page in one <form>: unwrap when it holds real content
-    .replace(/<form\b[\s\S]*?<\/form>/gi, m =>
-      /<(?:p|article|main)\b/i.test(m) ? m.replace(/<\/?form\b[^>]*>/gi, '') : '')
-    .replace(/<template[\s\S]*?<\/template>/gi, '')
-    .replace(/<canvas[\s\S]*?<\/canvas>/gi, '')
+  out = replaceElements(out, 'footer', () => '')
+  out = replaceElements(out, 'aside', () => '')
+  out = replaceElements(out, 'dialog', () => '')
+  // ASP.NET-style sites wrap the whole page in one <form>: unwrap when it holds real content
+  out = replaceElements(out, 'form', m =>
+    /<(?:p|article|main)\b/i.test(m) ? m.replace(/<\/?form\b[^<>]{0,4000}>/gi, '') : '')
+  out = replaceElements(out, 'template', () => '')
+  return replaceElements(out, 'canvas', () => '')
+}
+
+/**
+ * Replace each `<tag ...>...</tag>` block (up to the first closing tag). Linear
+ * time on hostile input, unlike a lazy regex: every search either advances or,
+ * when no closing tag is left, ends the scan. Unclosed elements are kept.
+ */
+function replaceElements(html: string, tag: string, fn: (block: string) => string): string {
+  const openRe = new RegExp(`<${tag}(?=[\\s/>])`, 'gi')
+  const closeRe = new RegExp(`</${tag}\\s{0,100}>`, 'gi')
+  const parts: string[] = []
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = openRe.exec(html))) {
+    closeRe.lastIndex = openRe.lastIndex
+    if (!closeRe.exec(html)) break
+    parts.push(html.slice(last, m.index), fn(html.slice(m.index, closeRe.lastIndex)))
+    last = closeRe.lastIndex
+    openRe.lastIndex = last
+  }
+  parts.push(html.slice(last))
+  return parts.join('')
 }
 
 /**
@@ -135,8 +155,8 @@ export function stripHeavyTags(html: string): string {
  * byline). Single linear pass over the article/header tags.
  */
 function stripHeadersOutsideArticles(html: string): string {
-  const tagRe = /<(\/?)(article|header)\b[^>]*>/gi
-  const closeRe = /<\/header\s*>/gi
+  const tagRe = /<(\/?)(article|header)(?=[\s/>])/gi
+  const closeRe = /<\/header\s{0,100}>/gi
   let depth = 0
   let last = 0
   let out = ''
@@ -331,19 +351,33 @@ function overlapRatio(text: string, collected: Set<string>): number {
   return ps.filter(p => collected.has(p)).length / ps.length
 }
 
+/** Text of an ATX heading line, or null. Plain string handling: no regex backtracking on long lines. */
+function headingText(line: string): string | null {
+  const t = line.trim()
+  let level = 0
+  while (level < t.length && t[level] === '#') level++
+  if (level === 0 || level > 6 || t.length > 500 || !/\s/.test(t[level] ?? '')) return null
+  let end = t.length
+  while (end > level && t[end - 1] === '#') end--
+  return normText(t.slice(level, end)).toLowerCase()
+}
+
 /** Drop a leading heading that repeats the article title. */
 function stripRepeatedTitle(text: string, titles: string[]): string {
   const lines = text.split('\n')
   const i = lines.findIndex(l => l.trim() !== '')
   if (i < 0) return text
-  const m = lines[i].match(/^#{1,6}\s+(.*?)\s*#*\s*$/)
-  if (m && titles.includes(normText(m[1]).toLowerCase())) lines.splice(i, 1)
-  return lines.join('\n').replace(/^\s+/, '')
+  const h = headingText(lines[i])
+  if (h !== null && titles.includes(h)) lines.splice(i, 1)
+  return lines.join('\n').trimStart()
 }
 
 function firstHeading(text: string): string | null {
-  const m = text.match(/^#{1,6}\s+(.*?)\s*#*\s*$/m)
-  return m ? normText(m[1]).toLowerCase() : null
+  for (const line of text.split('\n')) {
+    const h = headingText(line)
+    if (h) return h
+  }
+  return null
 }
 
 export async function fetchFullText(articleUrl: string, options?: FetchFullTextOptions): Promise<FullTextResult> {
