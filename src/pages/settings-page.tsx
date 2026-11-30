@@ -19,7 +19,7 @@ import { Separator } from '@/components/ui/separator'
 
 declare const __APP_VERSION__: string
 
-const TABS = ['general', 'labels', 'appearance', 'integration', 'plugins', 'security', 'data', 'viewer', 'about'] as const
+const TABS = ['general', 'labels', 'mutedWords', 'appearance', 'integration', 'plugins', 'security', 'data', 'viewer', 'about'] as const
 
 export function SettingsPage() {
   const { tab: tabParam } = useParams<{ tab?: string }>()
@@ -75,11 +75,11 @@ export function SettingsPage() {
           )}
 
           {tab === 'labels' && (
-            <>
-              <LabelsSection />
-              <Separator />
-              <MuteRulesSection />
-            </>
+            <LabelsSection />
+          )}
+
+          {tab === 'mutedWords' && (
+            <MuteRulesSection />
           )}
 
           {tab === 'data' && (

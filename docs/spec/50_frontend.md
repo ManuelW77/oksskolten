@@ -224,5 +224,5 @@ Supported bulk actions:
 | Entry point | `EyeOff` chip in the article toolbar (overlay, page and touch) opens `MuteRuleDialog` |
 | Dialog | Title words as chips (tap adjacent chips to build a phrase, a non-adjacent tap starts a new selection), editable text input, "whole words only" switch, scope select (all feeds / only this feed), debounced `POST /api/mute-rules/preview` ("N articles, M unread" plus sample titles, warning above 50) |
 | After save | Toast with Undo (deletes the rule). Muted articles are removed in place from cached lists via `removeCachedArticles` in `src/lib/articleLists.ts` (`has_more` / `next_cursor` untouched, aggregate and page entries rewritten together), counts are revalidated. Undo and settings changes dispatch `LISTS_STALE_EVENT` |
-| Settings | "Muted words" section (`mute-rules-section.tsx`) below the labels in Settings > Labels: list with pattern, scope, mode and hidden count, add / edit / delete |
+| Settings | "Muted words" section (`mute-rules-section.tsx`) as its own tab in Settings (`/settings/mutedWords`): list with pattern, scope, mode and hidden count, add / edit / delete |
 | Matching | `shared/muteRules.ts`, shared with the server. Demo mode acknowledges rules but hides nothing |
