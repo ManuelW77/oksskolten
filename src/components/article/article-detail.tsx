@@ -5,6 +5,9 @@ import { renderMarkdown } from '../../lib/markdown'
 import { sanitizeHtml } from '../../lib/sanitize'
 import { fetcher, apiPost } from '../../lib/fetcher'
 import { queueSeenIds } from '../../lib/offlineQueue'
+import { isQueueableError } from '../../lib/markSeenWithQueue'
+import { applyOptimisticRead, settleReads } from '../../lib/unreadCounts'
+import { patchCachedArticles } from '../../lib/articleLists'
 import { useSWRConfig } from 'swr'
 import { trackRead } from '../../lib/readTracker'
 import { useArticleActions } from '../../hooks/use-article-actions'
@@ -23,6 +26,7 @@ import { Skeleton } from '../ui/skeleton'
 import { Callout } from '../ui/callout'
 import { ArticleZapNavigation } from './article-zap-navigation'
 import { ArticleToolbar } from './article-toolbar'
+import { MuteRuleDialog } from './mute-rule-dialog'
 import { ArticleSummarySection } from './article-summary-section'
 import { ArticleTranslationBanner } from './article-translation-banner'
 import { ArticleIncompleteContentBanner } from './article-incomplete-content-banner'
@@ -44,7 +48,7 @@ export function ArticleDetail({ articleUrl, enableZapNavigation = false }: Artic
   const { t, tError, isKeyNotSetError, locale } = useI18n()
   const articleKey = `/api/articles/by-url?url=${encodeURIComponent(articleUrl)}`
   const { data: article, error, mutate } = useSWR<ArticleDetailData>(articleKey, fetcher)
-  const { mutate: globalMutate } = useSWRConfig()
+  const { mutate: globalMutate, cache } = useSWRConfig()
 
   const isUserLang = article?.lang === (translateTargetLang || locale)
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null)
@@ -65,6 +69,7 @@ export function ArticleDetail({ articleUrl, enableZapNavigation = false }: Artic
     toggleBookmark, toggleLike, handleArchiveImages, handleDelete,
   } = useArticleActions(article, articleKey)
   const chat = useChatInline(article?.id ?? 0)
+  const [muteOpen, setMuteOpen] = useState(false)
 
   // Sync translation/summary back into SWR cache so it persists across navigations
   useEffect(() => {
@@ -88,15 +93,26 @@ export function ArticleDetail({ articleUrl, enableZapNavigation = false }: Artic
       if (isFirstSeen) {
         trackRead(article.id)
       }
+      // Opening an unread article: drop the sidebar counters right away, then
+      // let the server value win once the write settled.
+      if (isFirstSeen) applyOptimisticRead(globalMutate, article)
       apiPost(`/api/articles/${article.id}/read`)
-        .then(() => globalMutate((key: string) => typeof key === 'string' && key.startsWith('/api/feeds')))
-        .catch(async () => {
-          if (isFirstSeen) {
+        .then(() => {
+          // Resuming a list must show the article as read without refetching it
+          const now = new Date().toISOString()
+          patchCachedArticles(cache, globalMutate, a => a.id === article.id && a.seen_at == null, a => ({ ...a, seen_at: now }))
+        })
+        .catch(async (err) => {
+          if (isFirstSeen && isQueueableError(err)) {
             await queueSeenIds([article.id])
           }
         })
+        .finally(() => {
+          if (isFirstSeen) settleReads(globalMutate, [article.id])
+          else void globalMutate((key: string) => typeof key === 'string' && key.startsWith('/api/feeds'))
+        })
     }
-  }, [article, globalMutate])
+  }, [article, globalMutate, cache])
 
   const content = useMemo(() => {
     if (!article) return ''
@@ -222,7 +238,9 @@ export function ArticleDetail({ articleUrl, enableZapNavigation = false }: Artic
         onToggleLike={toggleLike}
         onArchiveImages={handleArchiveImages}
         onDelete={() => setDeleteConfirmOpen(true)}
+        onMute={() => setMuteOpen(true)}
       />
+      <MuteRuleDialog open={muteOpen} onOpenChange={setMuteOpen} article={article} />
 
       {/* Inline Chat Panel */}
       {chatPosition === 'inline' && chat.open && (

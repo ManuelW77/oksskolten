@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { getLabels, getLabelById, createLabel, updateLabel, deleteLabel, reorderLabels, getArticlesByLabel } from '../db.js'
 import { requireJson } from '../auth.js'
+import { decodeCursor, encodeCursor, cursorFromRow, type ListCursor } from '../lib/cursor.js'
 import { NumericIdParams, parseOrBadRequest } from '../lib/validation.js'
 
 const MatchField = z.enum(['title', 'full_text', 'both'])
@@ -36,6 +37,7 @@ const LabelArticlesQuery = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
   offset: z.coerce.number().int().min(0).default(0),
   unread: z.string().optional(),
+  cursor: z.string().optional(),
 })
 
 export async function labelRoutes(api: FastifyInstance): Promise<void> {
@@ -121,11 +123,22 @@ export async function labelRoutes(api: FastifyInstance): Promise<void> {
       const query = parseOrBadRequest(LabelArticlesQuery, request.query, reply)
       if (!query) return
       const unreadOnly = query.unread === '1'
-      const result = getArticlesByLabel(params.id, { limit: query.limit, offset: query.offset, unreadOnly })
+      let cursor: ListCursor | undefined
+      if (query.cursor) {
+        try {
+          cursor = decodeCursor(query.cursor)
+        } catch {
+          reply.status(400).send({ error: 'Invalid cursor' })
+          return
+        }
+      }
+      const result = getArticlesByLabel(params.id, { limit: query.limit, offset: query.offset, unreadOnly, cursor })
+      const last = result.items[result.items.length - 1]
       reply.send({
         articles: result.items,
         total: result.total,
         has_more: result.hasMore,
+        ...(result.hasMore && last ? { next_cursor: encodeCursor(cursorFromRow(last as unknown as { id: number } & Record<string, unknown>, 'published_at')) } : {}),
       })
     },
   )

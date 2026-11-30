@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSWRConfig } from 'swr'
 import { apiPatch, apiPost, apiDelete } from '../lib/fetcher'
-import type { ArticleDetail } from '../../shared/types'
+import { patchCachedArticles } from '../lib/articleLists'
+import type { ArticleDetail, ArticleListItem } from '../../shared/types'
 
 export function useArticleActions(article: ArticleDetail | undefined, articleKey: string) {
   const navigate = useNavigate()
@@ -22,16 +23,12 @@ export function useArticleActions(article: ArticleDetail | undefined, articleKey
     setOptimisticLiked(undefined)
   }, [article?.id])
 
-  const revalidateLists = useCallback(() => {
-    // globalMutate(filterFn) silently skips $inf$ keys produced by
-    // useSWRInfinite, so walk the cache directly to cover both
-    // /api/feeds (regular) and /api/articles (infinite) entries.
-    for (const key of cache.keys()) {
-      if (typeof key !== 'string') continue
-      if (key.includes('/api/feeds') || key.includes('/api/articles')) {
-        void globalMutate(key)
-      }
-    }
+  // Patch the article in every cached list in place instead of refetching:
+  // a refetch would shift an open, scrolled list. Counts (bookmark/like totals
+  // live in /api/feeds) are revalidated.
+  const syncLists = useCallback((articleId: number, patch: Partial<ArticleListItem>) => {
+    patchCachedArticles(cache, globalMutate, a => a.id === articleId, a => ({ ...a, ...patch }))
+    void globalMutate('/api/feeds')
   }, [globalMutate, cache])
 
   const toggleBookmark = useCallback(async () => {
@@ -44,12 +41,12 @@ export function useArticleActions(article: ArticleDetail | undefined, articleKey
     try {
       await apiPatch(`/api/articles/${article.id}/bookmark`, { bookmarked: next })
       void globalMutate(articleKey)
-      revalidateLists()
+      syncLists(article.id, { bookmarked_at: next ? new Date().toISOString() : null })
     } catch {
       setOptimisticBookmark(undefined)
       void globalMutate(articleKey)
     }
-  }, [article, articleKey, isBookmarked, globalMutate, revalidateLists])
+  }, [article, articleKey, isBookmarked, globalMutate, syncLists])
 
   const toggleLike = useCallback(async () => {
     if (!article) return
@@ -62,12 +59,12 @@ export function useArticleActions(article: ArticleDetail | undefined, articleKey
     try {
       await apiPatch(`/api/articles/${article.id}/like`, { liked: next })
       void globalMutate(articleKey)
-      revalidateLists()
+      syncLists(article.id, { liked_at: nextLikedAt })
     } catch {
       setOptimisticLiked(undefined)
       void globalMutate(articleKey)
     }
-  }, [article, articleKey, isLiked, globalMutate, revalidateLists])
+  }, [article, articleKey, isLiked, globalMutate, syncLists])
 
   const handleArchiveImages = useCallback(async () => {
     if (!article || archivingImages) return

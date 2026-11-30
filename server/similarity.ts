@@ -2,6 +2,7 @@ import { meiliSearch, buildMeiliFilter } from './search/client.js'
 import { isSearchReady } from './search/sync.js'
 import { getArticlesByIds, markArticleSeen } from './db.js'
 import { insertSimilarity } from './db/similarities.js'
+import { isArticleMuted } from './db/muteRules.js'
 import { logger } from './logger.js'
 
 const log = logger.child('similarity')
@@ -52,6 +53,8 @@ export async function detectAndStoreSimilarArticles(
 ): Promise<void> {
   try {
     if (!isSearchReady()) return
+    // Muted articles are hidden and not indexed: no similarity links for them
+    if (isArticleMuted(articleId)) return
 
     // Build time window filter: ±3 days around published_at
     const refDate = publishedAt ? new Date(publishedAt) : new Date()

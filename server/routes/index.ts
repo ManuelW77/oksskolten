@@ -8,6 +8,7 @@ import { adminRoutes } from './admin.js'
 import { apiKeyRoutes } from './apiKeys.js'
 import { statsRoutes } from './stats.js'
 import { labelRoutes } from './labels.js'
+import { muteRuleRoutes } from './muteRules.js'
 
 export function registerApi(app: FastifyInstance): void {
   app.register(async function apiRoutes(api) {
@@ -22,5 +23,6 @@ export function registerApi(app: FastifyInstance): void {
     await api.register(apiKeyRoutes)
     await api.register(statsRoutes)
     await api.register(labelRoutes)
+    await api.register(muteRuleRoutes)
   })
 }

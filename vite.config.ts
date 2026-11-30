@@ -132,7 +132,8 @@ export default defineConfig(({ mode }) => {
               options: {
                 cacheName: 'api',
                 expiration: { maxEntries: 100, maxAgeSeconds: 86400 },
-                networkTimeoutSeconds: 5,
+                // No networkTimeoutSeconds: a slow server must not fall back to
+                // up-to-24h-old lists/counts. The cache is only the offline fallback.
               },
             },
             {

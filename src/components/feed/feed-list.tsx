@@ -27,6 +27,13 @@ import { useAppLayout } from '../../app'
 import { extractDomain } from '../../lib/url'
 import type { FeedWithCounts, Category, LabelWithCount } from '../../../shared/types'
 
+/**
+ * Sidebar counts poll while the tab is visible (SWR pauses hidden tabs by
+ * default) and refresh on focus, so new articles show up in the numbers.
+ * Kept modest: the server rate limit is 300 req/min.
+ */
+const SIDEBAR_POLL = { refreshInterval: 60_000, revalidateOnFocus: true }
+
 function isFeedInactive(feed: FeedWithCounts): boolean {
   if (feed.article_count === 0) return false
   if (!feed.latest_published_at) return true
@@ -75,12 +82,12 @@ export function FeedList({ isOpen, onClose, onBackdropClose, onCollapse, onMarkA
   const selectedCategoryId = categoryId ? Number(categoryId) : null
   const selectedLabelId = labelId ? Number(labelId) : null
   const { progress, startFeedFetch, subscribeFeedFetch } = useFetchProgressContext()
-  const { data: feedsData, mutate: mutateFeeds } = useSWR<{ feeds: FeedWithCounts[]; bookmark_count: number; like_count: number; clip_feed_id: number | null }>('/api/feeds', fetcher)
+  const { data: feedsData, mutate: mutateFeeds } = useSWR<{ feeds: FeedWithCounts[]; bookmark_count: number; like_count: number; clip_feed_id: number | null }>('/api/feeds', fetcher, SIDEBAR_POLL)
   const { data: categoriesData, mutate: mutateCategories } = useSWR<{ categories: Category[] }>('/api/categories', fetcher)
   const { settings } = useAppLayout()
   const labelUnreadOnly = settings.labelUnreadOnly === 'on'
   const labelsUrl = labelUnreadOnly ? '/api/labels?unread=1' : '/api/labels'
-  const { data: labelsData } = useSWR<{ labels: LabelWithCount[] }>(labelsUrl, fetcher)
+  const { data: labelsData } = useSWR<{ labels: LabelWithCount[] }>(labelsUrl, fetcher, SIDEBAR_POLL)
   const labels = labelsData?.labels ?? []
   const [labelsCollapsed, setLabelsCollapsed] = useState(false)
   const feeds = useMemo(() => feedsData?.feeds ?? [], [feedsData])

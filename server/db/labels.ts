@@ -1,4 +1,5 @@
 import { getDb, runNamed } from './connection.js'
+import { cursorCondition, type ListCursor } from '../lib/cursor.js'
 import type { ArticleListItem, Label, LabelRule, LabelWithCount } from '../../shared/types.js'
 
 // ---------------------------------------------------------------------------
@@ -391,7 +392,7 @@ export function deleteLabel(id: number): boolean {
 
 export function getArticlesByLabel(
   labelId: number,
-  opts: { limit: number; offset: number; unreadOnly?: boolean },
+  opts: { limit: number; offset: number; unreadOnly?: boolean; cursor?: ListCursor },
 ): { items: ArticleListItem[]; total: number; hasMore: boolean } {
   // Membership (including the exclusive-label exclusion) is precomputed in
   // article_labels, so this is a fast indexed JOIN rather than a full-text scan.
@@ -404,6 +405,9 @@ export function getArticlesByLabel(
     WHERE al.label_id = ?${unreadClause}
   `).get(labelId) as { n: number }).n
 
+  const cursorParams: Record<string, unknown> = {}
+  const cursorClause = opts.cursor ? ' AND ' + cursorCondition('a.published_at', 'a.id', opts.cursor, cursorParams) : ''
+
   const itemsWithExtra = getDb().prepare(`
     SELECT a.id, a.feed_id, f.name AS feed_name, a.title, a.url,
            a.published_at, a.lang, a.summary, a.excerpt, a.og_image,
@@ -411,10 +415,15 @@ export function getArticlesByLabel(
     FROM article_labels al
     JOIN active_articles a ON a.id = al.article_id
     JOIN feeds f ON f.id = a.feed_id
-    WHERE al.label_id = ?${unreadClause}
-    ORDER BY a.published_at DESC
-    LIMIT ? OFFSET ?
-  `).all(labelId, opts.limit + 1, opts.offset) as ArticleListItem[]
+    WHERE al.label_id = @labelId${unreadClause}${cursorClause}
+    ORDER BY a.published_at DESC, a.id DESC
+    LIMIT @limit OFFSET @offset
+  `).all({
+    labelId,
+    limit: opts.limit + 1,
+    offset: opts.cursor ? 0 : opts.offset,
+    ...cursorParams,
+  }) as ArticleListItem[]
 
   const hasMore = itemsWithExtra.length > opts.limit
   const items = hasMore ? itemsWithExtra.slice(0, opts.limit) : itemsWithExtra

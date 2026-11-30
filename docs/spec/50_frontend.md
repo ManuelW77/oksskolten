@@ -88,7 +88,10 @@ Pull-to-refresh calls `startFeedFetch(feedId)` on individual feed pages to fetch
 | Add feed (`POST /api/feeds`) | `/api/feeds` |
 | Delete feed (`DELETE /api/feeds/:id`) | `/api/feeds`, `/api/articles` |
 | Update feed (`PATCH /api/feeds/:id`) | `/api/feeds` |
-| Seen/read update (`PATCH .../seen`, `POST .../read`) | `/api/feeds` (to update unread_count) |
+| Seen/read update (`PATCH .../seen`, `POST .../read`) | Unread counts are decremented optimistically in `/api/feeds` (and the current label in `/api/labels?unread=1`); once no mark is pending, `/api/feeds`, `/api/labels` and `/api/labels?unread=1` are revalidated (exact keys). The sidebar also polls these every 60 s while visible |
+| Bookmark / like toggle | The article is patched in place in all cached lists (no refetch); `/api/feeds` is revalidated |
+
+**Article list paging**: `useSWRInfinite` with `revalidateFirstPage: false`. Page 1 uses `offset=0`, later pages use the previous response's `next_cursor` (offset fallback for demo mode). Entering a list fresh (sidebar switch, first visit) drops its cached pages and loads page 1; resuming (saved scroll position, e.g. back from an article) keeps the cached list with no refetch. New articles do not appear in an open list until it is re-entered, pulled to refresh or reloaded. A finished feed fetch refreshes an open list only when the user is at the top.
 
 
 ### Feed Metrics
@@ -174,9 +177,9 @@ Progressive Web App support via `vite-plugin-pwa`.
 | Start URL | `/inbox` |
 | Cache strategy (Favicon) | CacheFirst (30 days) |
 | Cache strategy (Article detail API) | StaleWhileRevalidate (7 days) |
-| Cache strategy (General API) | NetworkFirst (24 hours, 5s timeout) |
+| Cache strategy (General API) | NetworkFirst (24 hours, no network timeout; the cache is only an offline fallback) |
 | Cache strategy (Images) | CacheFirst (30 days) |
-| Offline queue | Accumulates unsynced read IDs in IndexedDB (`reader-offline` DB) and batch-syncs via `POST /api/articles/batch-seen` when back online |
+| Offline queue | Accumulates unsynced read IDs in IndexedDB (`reader-offline` DB) and batch-syncs via `POST /api/articles/batch-seen` (chunks of at most 100 ids) when back online or when the tab becomes visible. Only transient failures (network, 5xx, 401, 429) are queued; chunks rejected with a permanent 4xx are dropped, and only the rows that were sent are deleted |
 | Update notification | When a new service worker is available, a persistent toast ("New version available") with a reload button is displayed via `sonner`. Clicking reload activates the new worker and refreshes the page |
 
 ### Custom Theme Import
@@ -213,3 +216,13 @@ Supported bulk actions:
 | Mark All Read | Calls `POST /api/feeds/:id/mark-all-seen` for each feed |
 | Fetch | Fetches each selected enabled feed sequentially |
 | Delete | Requires confirmation dialog. Deletes each feed via `DELETE /api/feeds/:id` |
+
+### Mute Rules (Muted Words)
+
+| Item | Detail |
+|---|---|
+| Entry point | `EyeOff` chip in the article toolbar (overlay, page and touch) opens `MuteRuleDialog` |
+| Dialog | Title words as chips (tap adjacent chips to build a phrase, a non-adjacent tap starts a new selection), editable text input, "whole words only" switch, scope select (all feeds / only this feed), debounced `POST /api/mute-rules/preview` ("N articles, M unread" plus sample titles, warning above 50) |
+| After save | Toast with Undo (deletes the rule). Muted articles are removed in place from cached lists via `removeCachedArticles` in `src/lib/articleLists.ts` (`has_more` / `next_cursor` untouched, aggregate and page entries rewritten together), counts are revalidated. Undo and settings changes dispatch `LISTS_STALE_EVENT` |
+| Settings | "Muted words" section (`mute-rules-section.tsx`) below the labels in Settings > Labels: list with pattern, scope, mode and hidden count, add / edit / delete |
+| Matching | `shared/muteRules.ts`, shared with the server. Demo mode acknowledges rules but hides nothing |

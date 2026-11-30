@@ -10,6 +10,7 @@ import { ApiTokenSettings } from '../components/settings/api-token-settings'
 import { ImageStorageSettings } from '../components/settings/image-storage-settings'
 import { GeneralTab } from './settings/general-tab'
 import { LabelsSection } from './settings/sections/labels-section'
+import { MuteRulesSection } from './settings/sections/mute-rules-section'
 import { FeedsSection } from './settings/sections/feeds-section'
 const AppearanceTab = lazy(() => import('./settings/appearance-tab').then(m => ({ default: m.AppearanceTab })))
 import { IntegrationTab } from './settings/integration-tab'
@@ -74,7 +75,11 @@ export function SettingsPage() {
           )}
 
           {tab === 'labels' && (
-            <LabelsSection />
+            <>
+              <LabelsSection />
+              <Separator />
+              <MuteRulesSection />
+            </>
           )}
 
           {tab === 'data' && (

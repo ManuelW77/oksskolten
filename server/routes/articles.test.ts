@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { setupTestDb } from '../__tests__/helpers/testDb.js'
 import { buildApp } from '../__tests__/helpers/buildApp.js'
-import { createFeed, createCategory, insertArticle, markArticleSeen } from '../db.js'
+import { createFeed, createCategory, insertArticle, markArticleSeen, createLabel } from '../db.js'
 import type { FastifyInstance } from 'fastify'
 
 // ---------------------------------------------------------------------------
@@ -446,5 +446,141 @@ describe('GET /api/articles?unread=1 — total_all field', () => {
 
     const res = await app.inject({ method: 'GET', url: '/api/articles' })
     expect(res.json().total_all).toBeUndefined()
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// Keyset cursor pagination
+// ---------------------------------------------------------------------------
+
+type PageJson = { articles: { id: number; title: string }[]; has_more: boolean; next_cursor?: string; total: number }
+
+async function getPage(url: string): Promise<PageJson> {
+  const res = await app.inject({ method: 'GET', url })
+  expect(res.statusCode).toBe(200)
+  return res.json()
+}
+
+describe('GET /api/articles cursor pagination', () => {
+  it('pages through all articles with ties and a null published_at boundary', async () => {
+    const feed = seedFeed()
+    const ids: number[] = []
+    // 3 articles share a timestamp, 2 are older, 2 have no published_at
+    for (let i = 0; i < 3; i++) ids.push(seedArticle(feed.id, { url: `https://e.com/t${i}`, published_at: '2025-03-01T00:00:00Z' }))
+    for (let i = 0; i < 2; i++) ids.push(seedArticle(feed.id, { url: `https://e.com/o${i}`, published_at: '2025-01-01T00:00:00Z' }))
+    for (let i = 0; i < 2; i++) ids.push(seedArticle(feed.id, { url: `https://e.com/n${i}`, published_at: null }))
+
+    const seen: number[] = []
+    let url = '/api/articles?limit=2&no_floor=1'
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await getPage(url)
+      seen.push(...page.articles.map(a => a.id))
+      if (!page.has_more) {
+        expect(page.next_cursor).toBeUndefined()
+        break
+      }
+      expect(page.next_cursor).toBeTruthy()
+      url = `/api/articles?limit=2&no_floor=1&cursor=${page.next_cursor}`
+    }
+    expect(seen).toHaveLength(7)
+    expect(new Set(seen)).toEqual(new Set(ids))
+    // ties and nulls are ordered by id DESC within their group
+    expect(seen.slice(0, 3)).toEqual(ids.slice(0, 3).reverse())
+    expect(seen.slice(5)).toEqual(ids.slice(5).reverse())
+  })
+
+  it('does not skip or duplicate when articles are marked read or inserted between pages', async () => {
+    const feed = seedFeed()
+    const ids: number[] = []
+    for (let i = 0; i < 6; i++) ids.push(seedArticle(feed.id, { url: `https://e.com/a${i}`, published_at: `2025-02-0${i + 1}T00:00:00Z` }))
+    // newest first: ids[5], ids[4], ...
+    const first = await getPage('/api/articles?unread=1&limit=2')
+    expect(first.articles.map(a => a.id)).toEqual([ids[5], ids[4]])
+
+    // concurrent mark-read of already shown + upcoming articles, plus a brand-new newest article
+    markArticleSeen(ids[5], true)
+    markArticleSeen(ids[3], true)
+    seedArticle(feed.id, { url: 'https://e.com/new', published_at: '2025-04-01T00:00:00Z' })
+
+    const second = await getPage(`/api/articles?unread=1&limit=2&cursor=${first.next_cursor}`)
+    expect(second.articles.map(a => a.id)).toEqual([ids[2], ids[1]])
+    const third = await getPage(`/api/articles?unread=1&limit=2&cursor=${second.next_cursor}`)
+    expect(third.articles.map(a => a.id)).toEqual([ids[0]])
+    expect(third.has_more).toBe(false)
+  })
+
+  it('does not change total / floor counts when a cursor is given', async () => {
+    const feed = seedFeed()
+    for (let i = 0; i < 5; i++) seedArticle(feed.id, { url: `https://e.com/c${i}`, published_at: `2025-02-0${i + 1}T00:00:00Z` })
+    const first = await getPage('/api/articles?limit=2&no_floor=1')
+    const second = await getPage(`/api/articles?limit=2&no_floor=1&cursor=${first.next_cursor}`)
+    expect(second.total).toBe(first.total)
+  })
+
+  it('supports read_at and liked_at orders', async () => {
+    const feed = seedFeed()
+    const a = seedArticle(feed.id, { url: 'https://e.com/r1' })
+    const b = seedArticle(feed.id, { url: 'https://e.com/r2' })
+    const c = seedArticle(feed.id, { url: 'https://e.com/r3' })
+    for (const id of [a, b, c]) {
+      await app.inject({ method: 'POST', url: `/api/articles/${id}/read` })
+      await app.inject({ method: 'PATCH', url: `/api/articles/${id}/like`, headers: json, payload: { liked: true } })
+    }
+    for (const mode of ['read=1', 'liked=1']) {
+      const p1 = await getPage(`/api/articles?${mode}&limit=2`)
+      expect(p1.next_cursor).toBeTruthy()
+      const p2 = await getPage(`/api/articles?${mode}&limit=2&cursor=${p1.next_cursor}`)
+      expect(new Set([...p1.articles, ...p2.articles].map(x => x.id))).toEqual(new Set([a, b, c]))
+      expect(p2.articles).toHaveLength(1)
+    }
+  })
+
+  it('keeps sort=score offset-only (no next_cursor)', async () => {
+    const feed = seedFeed()
+    for (let i = 0; i < 3; i++) seedArticle(feed.id, { url: `https://e.com/s${i}` })
+    const page = await getPage('/api/articles?sort=score&limit=2')
+    expect(page.has_more).toBe(true)
+    expect(page.next_cursor).toBeUndefined()
+  })
+
+  it('rejects an invalid cursor with 400', async () => {
+    for (const bad of ['!!!', Buffer.from('{"v":1,"id":"x"}').toString('base64url'), Buffer.from('nope').toString('base64url')]) {
+      const res = await app.inject({ method: 'GET', url: `/api/articles?cursor=${bad}` })
+      expect(res.statusCode).toBe(400)
+    }
+  })
+
+  it('still supports offset paging', async () => {
+    const feed = seedFeed()
+    for (let i = 0; i < 3; i++) seedArticle(feed.id, { url: `https://e.com/off${i}`, published_at: `2025-02-0${i + 1}T00:00:00Z` })
+    const page = await getPage('/api/articles?limit=2&offset=2&no_floor=1')
+    expect(page.articles).toHaveLength(1)
+  })
+})
+
+describe('GET /api/labels/:id/articles cursor pagination', () => {
+  it('pages with a cursor across ties and null published_at', async () => {
+    const feed = seedFeed()
+    const label = createLabel({ name: 'L', auto_summarize: false, exclusive: false, rules: [{ match_text: 'zzz', match_field: 'title', rule_type: 'or' }] })
+    const ids = [
+      seedArticle(feed.id, { title: 'zzz 1', url: 'https://e.com/l1', published_at: '2025-03-01T00:00:00Z' }),
+      seedArticle(feed.id, { title: 'zzz 2', url: 'https://e.com/l2', published_at: '2025-03-01T00:00:00Z' }),
+      seedArticle(feed.id, { title: 'zzz 3', url: 'https://e.com/l3', published_at: null }),
+      seedArticle(feed.id, { title: 'zzz 4', url: 'https://e.com/l4', published_at: null }),
+      seedArticle(feed.id, { title: 'zzz 5', url: 'https://e.com/l5', published_at: '2025-01-01T00:00:00Z' }),
+    ]
+    const seen: number[] = []
+    let url = `/api/labels/${label.id}/articles?limit=2`
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await getPage(url)
+      seen.push(...page.articles.map(a => a.id))
+      if (!page.has_more) break
+      url = `/api/labels/${label.id}/articles?limit=2&cursor=${page.next_cursor}`
+    }
+    expect(seen).toEqual([ids[1], ids[0], ids[4], ids[3], ids[2]])
+
+    const bad = await app.inject({ method: 'GET', url: `/api/labels/${label.id}/articles?cursor=bogus` })
+    expect(bad.statusCode).toBe(400)
   })
 })

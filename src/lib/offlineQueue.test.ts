@@ -25,6 +25,7 @@ interface MockObjectStore {
   add: (item: Record<string, unknown>) => { onsuccess: null; onerror: null }
   getAll: () => MockIDBRequest<MockRecord[]>
   clear: () => { onsuccess: null; onerror: null }
+  delete: (id: number) => { onsuccess: null; onerror: null }
 }
 
 interface MockIDBOpenRequest extends MockIDBRequest<MockIDBDatabase> {
@@ -65,6 +66,11 @@ function createMockIndexedDB() {
       },
       clear() {
         stores[storeName] = []
+        return { onsuccess: null, onerror: null }
+      },
+      delete(id: number) {
+        makeStore(storeName)
+        stores[storeName] = stores[storeName].filter(r => r.id !== id)
         return { onsuccess: null, onerror: null }
       },
     }
@@ -110,7 +116,7 @@ function createMockIndexedDB() {
       queueMicrotask(() => req.onsuccess?.())
       return req
     }),
-    _stores: stores,
+    get _stores() { return stores },
     _mockDB: mockDB,
   }
 }
@@ -172,6 +178,58 @@ describe('offlineQueue', () => {
       const ids = body.ids as number[]
       expect(new Set(ids).size).toBe(ids.length)
       expect(ids).toHaveLength(2)
+    })
+
+    const queued = (n: number, from = 1) => Array.from({ length: n }, (_, i) => from + i)
+
+    it('sends more than 100 queued ids in chunks of at most 100', async () => {
+      const { queueSeenIds, flushOfflineQueue } = await loadModule()
+      await queueSeenIds(queued(250))
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200 }))
+      await flushOfflineQueue()
+
+      const sizes = vi.mocked(fetch).mock.calls.map(c => JSON.parse(c[1]!.body as string).ids.length)
+      expect(sizes).toEqual([100, 100, 50])
+      expect(mockIDB._stores['read-queue']).toHaveLength(0)
+    })
+
+    it('drops a chunk the server rejects permanently instead of poisoning the queue', async () => {
+      const { queueSeenIds, flushOfflineQueue } = await loadModule()
+      await queueSeenIds(queued(150))
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: false, status: 400 })
+        .mockResolvedValueOnce({ ok: true, status: 200 })
+      vi.stubGlobal('fetch', fetchMock)
+      await flushOfflineQueue()
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(mockIDB._stores['read-queue']).toHaveLength(0)
+    })
+
+    it('keeps unsent rows after a transient failure and removes only the rows already sent', async () => {
+      const { queueSeenIds, flushOfflineQueue } = await loadModule()
+      await queueSeenIds(queued(150))
+      const fetchMock = vi.fn()
+        .mockResolvedValueOnce({ ok: true, status: 200 })
+        .mockResolvedValueOnce({ ok: false, status: 503 })
+      vi.stubGlobal('fetch', fetchMock)
+      await expect(flushOfflineQueue()).rejects.toThrow('flush failed')
+
+      const left = (mockIDB._stores['read-queue'] as unknown as Array<{ articleId: number }>).map(r => r.articleId)
+      expect(left).toEqual(queued(50, 101))
+    })
+
+    it('keeps rows added while the flush was in flight', async () => {
+      const { queueSeenIds, flushOfflineQueue } = await loadModule()
+      await queueSeenIds([1, 2])
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => {
+        await queueSeenIds([99])
+        return { ok: true, status: 200 }
+      }))
+      await flushOfflineQueue()
+
+      const left = (mockIDB._stores['read-queue'] as unknown as Array<{ articleId: number }>).map(r => r.articleId)
+      expect(left).toEqual([99])
     })
 
     it('throws when server returns error', async () => {

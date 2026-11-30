@@ -11,6 +11,7 @@ Articles support soft delete via a `purged_at` column. The `active_articles` VIE
 
 - **SELECT**: always use `FROM active_articles` / `JOIN active_articles`
 - **Never write `purged_at IS NULL`** in application code — that logic lives in the VIEW
+- Opening one article by direct link (`getArticleById` / `getArticleByUrl`) reads `unpurged_articles` (purged excluded, **muted included**). `active_articles` additionally hides muted articles (`muted_at IS NULL`), so never write `muted_at IS NULL` in application code either
 - The base `articles` table is only for:
   - INSERT / UPDATE / DELETE (SQLite cannot write through a VIEW)
   - `getExistingArticleUrls()` (URL dedup must see purged rows)

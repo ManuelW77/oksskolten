@@ -7,7 +7,7 @@ import { fetcher, apiPatch } from './lib/fetcher'
 import { LocaleContext, APP_NAME, type Locale, useI18n } from './lib/i18n'
 import { MD_BREAKPOINT } from './lib/breakpoints'
 import { useIsTouchDevice } from './hooks/use-is-touch-device'
-import { saveScrollPosition, restoreScrollPosition } from './hooks/use-scroll-restoration'
+import { saveScrollPosition, restoreScrollPosition, clearSavedScrollPosition, getSavedScrollPosition } from './hooks/use-scroll-restoration'
 import { useSwipeDrawer } from './hooks/use-swipe-drawer'
 import { Header } from './components/layout/header'
 import { ArticleList, type ArticleListHandle } from './components/article/article-list'
@@ -266,11 +266,16 @@ function getPageType(pathname: string): 'detail' | 'list' {
  * useLayoutEffect restores scroll synchronously before the browser paints,
  * meaning the fade-in animation already shows the page at the saved position.
  */
-function ScrollRestore({ pathname, pageType }: { pathname: string; pageType: string }) {
+function ScrollRestore({ pathname, pageType, openFresh }: { pathname: string; pageType: string; openFresh: boolean }) {
   useLayoutEffect(() => {
-    if (pageType === 'list') {
+    if (pageType !== 'list') return
+    if (openFresh || getSavedScrollPosition(pathname) === 0) {
+      window.scrollTo(0, 0)
+    } else {
       restoreScrollPosition(pathname)
     }
+    // openFresh is derived from the same navigation as pathname
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pathname, pageType])
   return null
 }
@@ -302,6 +307,22 @@ function AnimatedRoutes() {
     }
   }, [location.pathname])
 
+  // A sidebar-style switch between two lists (a PUSH) opens the target list
+  // fresh at the top: its saved scroll offset belongs to an older version of
+  // that list. Only list -> detail -> back resumes. Cleared during render so
+  // the list component, which renders before any effect, already sees it.
+  // Idempotent, so repeated renders are harmless.
+  // The same goes for opening a *different* list from an article's sidebar.
+  const lastListPath = useRef<string | null>(null)
+  const isListToListPush = currentAction === 'PUSH'
+    && pageType === 'list'
+    && prevPathname.current !== location.pathname
+    && (getPageType(prevPathname.current) === 'list' || lastListPath.current !== location.pathname)
+  if (isListToListPush) clearSavedScrollPosition(location.pathname)
+  useEffect(() => {
+    if (pageType === 'list') lastListPath.current = location.pathname
+  }, [pageType, location.pathname])
+
   // Only slide-in on touch devices navigating forward to a detail page
   const isDetailSlide = isTouchDevice && pageType === 'detail' && currentAction === 'PUSH'
   // On POP (swipe-back), skip the exit slide to avoid doubling with the native animation
@@ -323,7 +344,7 @@ function AnimatedRoutes() {
         }
         style={{ minHeight: '100vh' }}
       >
-        <ScrollRestore pathname={location.pathname} pageType={pageType} />
+        <ScrollRestore pathname={location.pathname} pageType={pageType} openFresh={isListToListPush} />
         <Routes location={location}>
           <Route element={<AppLayout />}>
             <Route path="/" element={<HomePageWrapper />} />

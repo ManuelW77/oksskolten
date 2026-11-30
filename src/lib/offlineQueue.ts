@@ -29,6 +29,14 @@ export async function queueSeenIds(ids: number[]): Promise<void> {
   })
 }
 
+/** The server rejects batch-seen requests with more ids than this. */
+export const SEEN_CHUNK_SIZE = 100
+
+/** HTTP statuses worth retrying later: transient server trouble, auth, rate limit. */
+export function isQueueableStatus(status: number): boolean {
+  return status === 0 || status >= 500 || status === 401 || status === 429
+}
+
 let flushing = false
 
 export async function flushOfflineQueue(): Promise<void> {
@@ -55,22 +63,30 @@ async function doFlush(): Promise<void> {
   if (items.length === 0) return
 
   const ids = [...new Set(items.map(i => i.articleId))]
-
-  // Attempt to send to server
   const { authHeaders } = await import('./fetcher')
-  const res = await fetch('/api/articles/batch-seen', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ ids }),
-  })
 
-  if (!res.ok) throw new Error('flush failed')
+  // Send in chunks the server accepts and delete only the rows that were
+  // sent, so rows queued meanwhile survive and one bad chunk cannot block the rest.
+  for (let i = 0; i < ids.length; i += SEEN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SEEN_CHUNK_SIZE)
+    const res = await fetch('/api/articles/batch-seen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ ids: chunk }),
+    })
 
-  // Clear the queue on success
-  const tx = db.transaction(STORE_NAME, 'readwrite')
-  tx.objectStore(STORE_NAME).clear()
-  await new Promise<void>((resolve, reject) => {
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
+    // Transient failure: keep this and all remaining rows for the next attempt.
+    if (!res.ok && isQueueableStatus(res.status ?? 0)) throw new Error('flush failed')
+    // Permanent 4xx (400/404/413/422 ...): drop the chunk rather than poison the queue.
+
+    const chunkSet = new Set(chunk)
+    const rowIds = items.filter(it => chunkSet.has(it.articleId)).map(it => it.id)
+    const tx = db.transaction(STORE_NAME, 'readwrite')
+    const store = tx.objectStore(STORE_NAME)
+    for (const rowId of rowIds) store.delete(rowId)
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  }
 }

@@ -340,7 +340,8 @@ Query parameters:
 | `read` | `"1"` | — | When specified, returns only read articles (`read_at IS NOT NULL`). For the `/history` route |
 | `sort` | `"score"` | — | When specified, sorts by score descending. When omitted, uses existing logic (liked→`liked_at DESC`, read→`read_at DESC`, otherwise→`published_at DESC`) |
 | `limit` | number | 20 | Number of items to fetch (max 100) |
-| `offset` | number | 0 | Offset |
+| `offset` | number | 0 | Offset. Ignored when `cursor` is given |
+| `cursor` | string | — | Opaque keyset cursor from a previous response's `next_cursor`. Continues strictly after the last row of that page (stable under concurrent mark-read and inserts). Ignored with `sort=score`. Invalid values return `400` |
 
 ```json
 // Response: 200
@@ -369,6 +370,8 @@ Query parameters:
 ```
 
 `feed_name` is fetched via a JOIN with the `feeds` table. `has_more` is `true` when `offset + articles.length < total`. The frontend stops infinite scrolling when `has_more === false`.
+
+**Keyset paging**: lists are ordered by the sort column `DESC` plus `id DESC` as tiebreaker (NULL `published_at` last). When `has_more` is `true` the response carries `next_cursor` (base64url JSON of the last row's sort value and id); pass it as `cursor` to fetch the next page. Cursors work for the `published_at`, `liked_at` and `read_at` orders and do not affect `total`/floor counts. `sort=score` stays offset-only and returns no `next_cursor`. `GET /api/labels/:id/articles` supports the same `cursor` / `next_cursor` pair (ordered by `published_at DESC, id DESC`); `offset` keeps working for API clients.
 
 **Smart Floor (Automatic Display Range Limiting)**
 
@@ -1149,3 +1152,17 @@ data: {"type":"feed-articles-found","feed_id":2,"total":3}
 ...
 data: {"type":"feed-complete","feed_id":2}
 ```
+
+#### Mute Rules
+
+Hide articles whose title contains given words. Muted articles disappear from lists, counts, search, labels and similar-article results, but can still be opened by direct link. Bookmarked, liked and clip-feed articles are never muted.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/mute-rules` | `{ rules: [{ id, pattern, whole_word, feed_id, created_at, muted_count }] }` (`muted_count` = currently muted articles the rule matches) |
+| POST | `/api/mute-rules` | Body `{ pattern, whole_word?: true, feed_id?: number \| null }`. `pattern` is trimmed, 1..200 chars, at least 2 letters/digits. `feed_id` must exist. 201 with the rule, 400 on invalid input, 409 on a duplicate (normalised pattern, `whole_word`, `feed_id`) |
+| PATCH | `/api/mute-rules/:id` | Partial update of the same fields. 404 / 409 as above |
+| DELETE | `/api/mute-rules/:id` | 204. Articles no other rule matches are unmuted again |
+| POST | `/api/mute-rules/preview` | Same body as POST, nothing is saved. Returns `{ count, unread_count, samples }` for the visible, non-exempt articles that would be hidden (`samples`: up to 5 titles) |
+
+Creating, updating or deleting a rule re-evaluates all non-purged articles (title, feed and exemption flags only) and syncs Meilisearch: muted documents are deleted, unmuted ones re-added in batches.

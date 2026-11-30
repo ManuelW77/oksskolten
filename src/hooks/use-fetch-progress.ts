@@ -1,6 +1,8 @@
 import { useState, useCallback } from 'react'
 import { useSWRConfig } from 'swr'
 import { authHeaders } from '../lib/fetcher'
+import { revalidateCounts } from '../lib/unreadCounts'
+import { dispatchListsStale } from '../lib/articleLists'
 
 interface FeedProgress {
   fetched: number
@@ -51,21 +53,17 @@ async function readSSE(
 
 export function useFetchProgress() {
   const [progress, setProgress] = useState<Map<number, FeedProgress>>(new Map())
-  const { mutate: globalMutate, cache } = useSWRConfig()
+  const { mutate: globalMutate } = useSWRConfig()
 
   const revalidate = useCallback(() => {
     void globalMutate((key: unknown) =>
       typeof key === 'string' && key.includes('/api/feeds'))
-    // globalMutate(filterFn) silently skips $inf$ keys from useSWRInfinite,
-    // so walk the cache directly to invalidate article list pages too. Covers
-    // the main list (/api/articles) and label article lists (/api/labels/:id/articles).
-    for (const key of cache.keys()) {
-      if (typeof key !== 'string') continue
-      if (key.includes('/api/articles') || key.includes('/api/labels')) {
-        void globalMutate(key)
-      }
-    }
-  }, [globalMutate, cache])
+    revalidateCounts(globalMutate)
+    // Open article lists must not shift under the user: each list decides for
+    // itself and refreshes only when scrolled to the top. Lists that are not
+    // open are reloaded when they are next entered.
+    dispatchListsStale()
+  }, [globalMutate])
 
   const startFeedFetch = useCallback(async (feedId: number): Promise<FetchResult> => {
     setProgress(prev => new Map(prev).set(feedId, { fetched: 0, total: 0 }))

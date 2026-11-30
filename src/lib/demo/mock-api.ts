@@ -124,6 +124,11 @@ export async function demoFetcher(url: string): Promise<unknown> {
     return demoStore.getCategories()
   }
 
+  // Mute rules are not persisted in the demo
+  if (path === '/api/mute-rules') {
+    return { rules: [] }
+  }
+
   if (path === '/api/me') {
     return { email: 'demo@example.com' }
   }
@@ -211,6 +216,15 @@ export async function demoApiPost(url: string, body?: unknown): Promise<unknown>
   const { path } = parsePath(url)
 
   // POST /api/feeds is handled by the fetch interceptor (SSE response)
+
+  // Mute rules: nothing is hidden in the demo, rules are acknowledged only
+  if (path === '/api/mute-rules/preview') {
+    return { count: 0, unread_count: 0, samples: [] }
+  }
+  if (path === '/api/mute-rules') {
+    const { pattern, whole_word, feed_id } = asBody<{ pattern: string; whole_word?: boolean; feed_id?: number | null }>(body)
+    return { id: Date.now(), pattern, whole_word: whole_word === false ? 0 : 1, feed_id: feed_id ?? null, created_at: new Date().toISOString() }
+  }
 
   // /api/articles/from-url (web clip)
   if (path === '/api/articles/from-url') {

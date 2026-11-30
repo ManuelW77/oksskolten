@@ -22,6 +22,10 @@ const updateSW = registerSW({
 
 window.addEventListener('online', () => flushOfflineQueue().catch(() => {}))
 if (navigator.onLine) flushOfflineQueue().catch(() => {})
+// Retry a previously failed flush when the tab becomes visible again
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && navigator.onLine) flushOfflineQueue().catch(() => {})
+})
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

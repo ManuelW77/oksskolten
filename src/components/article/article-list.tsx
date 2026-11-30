@@ -5,6 +5,8 @@ import useSWRInfinite from 'swr/infinite'
 import { useSWRConfig } from 'swr'
 import { fetcher } from '../../lib/fetcher'
 import { markSeenOnServer } from '../../lib/markSeenWithQueue'
+import { applyOptimisticRead, settleReads } from '../../lib/unreadCounts'
+import { clearListCache, patchCachedArticles, LISTS_STALE_EVENT } from '../../lib/articleLists'
 import { useI18n } from '../../lib/i18n'
 import { trackRead } from '../../lib/readTracker'
 import { useIsTouchDevice } from '../../hooks/use-is-touch-device'
@@ -32,6 +34,7 @@ interface ArticlesResponse {
   articles: ArticleListItem[]
   total: number
   has_more: boolean
+  next_cursor?: string
   total_without_floor?: number
   total_all?: number
 }
@@ -39,7 +42,13 @@ interface ArticlesResponse {
 const PAGE_SIZE = 20
 
 /** How often (ms) to flush the batch of read article IDs to the server */
-const BATCH_FLUSH_INTERVAL = 1500
+const BATCH_FLUSH_INTERVAL = 500
+
+/** A finished feed fetch refreshes the list only while the user is this close to the top (px). */
+const STALE_REFRESH_MAX_SCROLL = 100
+
+/** Bottom rootMargin of the read observer: everything below the header line intersects. */
+const EXPAND_BELOW_PX = 100000
 
 export interface ArticleListHandle {
   revalidate: () => void
@@ -65,7 +74,17 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
   const categoryId = categoryIdParam ? Number(categoryIdParam) : undefined
   const labelId = labelIdParam ? Number(labelIdParam) : undefined
   const isLabel = !!labelId
-  const [showReadArticles, setShowReadArticles] = useState(false)
+  // Identity of the currently displayed list. The component stays mounted
+  // across feed/category/label switches (the route's motion.div is keyed by
+  // page type, not pathname), so per-view state is keyed off this value rather
+  // than relying on unmount.
+  const viewKey = `${feedId ?? ''}|${categoryId ?? ''}|${labelId ?? ''}|${location.pathname}`
+  // Per-view toggles are stored together with the view they were set in, so
+  // they reset as part of the same render the view changes in.
+  const [showReadFor, setShowReadFor] = useState<string | null>(null)
+  const showReadArticles = showReadFor === viewKey
+  const [noFloorFor, setNoFloorFor] = useState<string | null>(null)
+  const noFloor = noFloorFor === viewKey
   const categoryUnreadOnly = !!categoryId && settings.categoryUnreadOnly === 'on'
   const unreadOnly = isInbox || (categoryUnreadOnly && !showReadArticles)
   const bookmarkedOnly = isBookmarks
@@ -73,7 +92,6 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
   const readOnly = isHistory
   const { autoMarkRead, dateMode, indicatorStyle, layout, articleOpenMode, keyboardNavigation, keybindings, labelUnreadOnly } = settings
   const [overlayUrl, setOverlayUrl] = useState<string | null>(null)
-  const [noFloor, setNoFloor] = useState(false)
   const displayConfig: ArticleDisplayConfig = useMemo(() => ({
     dateMode,
     indicatorStyle,
@@ -83,14 +101,20 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
   const isGridLayout = layout === 'card' || layout === 'magazine'
   const { t } = useI18n()
   const { progress, startFeedFetch } = useFetchProgressContext()
-  const { mutate: globalMutate } = useSWRConfig()
+  const { mutate: globalMutate, cache } = useSWRConfig()
   const getKey = (pageIndex: number, previousPageData: ArticlesResponse | null) => {
     if (previousPageData && !previousPageData.has_more) return null
+    // Keyset cursor when the server provided one (stable under concurrent
+    // reads/inserts); offset paging otherwise (page 1, demo mode, old servers).
+    const setPaging = (params: URLSearchParams) => {
+      params.set('limit', String(PAGE_SIZE))
+      if (previousPageData?.next_cursor) params.set('cursor', previousPageData.next_cursor)
+      else params.set('offset', String(pageIndex * PAGE_SIZE))
+    }
     if (isLabel && labelId) {
       const params = new URLSearchParams()
       if (labelUnreadOnly === 'on') params.set('unread', '1')
-      params.set('limit', String(PAGE_SIZE))
-      params.set('offset', String(pageIndex * PAGE_SIZE))
+      setPaging(params)
       return `/api/labels/${labelId}/articles?${params.toString()}`
     }
     const params = new URLSearchParams()
@@ -101,75 +125,95 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
     if (likedOnly) params.set('liked', '1')
     if (readOnly) params.set('read', '1')
     if (noFloor) params.set('no_floor', '1')
-    params.set('limit', String(PAGE_SIZE))
-    params.set('offset', String(pageIndex * PAGE_SIZE))
+    setPaging(params)
     return `/api/articles?${params.toString()}`
   }
+
+  // List entry: FRESH vs RESUMING.
+  //
+  // Resuming (back from an article, a saved scroll position, cached data) keeps
+  // the cached list exactly as it was, with no refetch. Entering fresh (sidebar
+  // switch, first visit) drops the cached pages of that list *before* the hook
+  // reads the cache, so only new data is shown and page 1 is fetched. Doing it
+  // here instead of via revalidateOnMount matters: revalidateOnMount on an
+  // infinite hook refetches ALL cached pages, and SWR keeps the cached size
+  // across remounts, so stale pages would be reloaded one by one.
+  // The cache surgery is idempotent, so a repeated render is harmless.
+  const firstKey = getKey(0, null) as string
+  const entryRef = useRef<{ viewKey: string; firstKey: string } | null>(null)
+  if (entryRef.current?.firstKey !== firstKey) {
+    const viewChanged = entryRef.current?.viewKey !== viewKey
+    const resuming = viewChanged && getSavedScrollPosition(location.pathname) > 0
+    entryRef.current = { viewKey, firstKey }
+    if (!resuming) clearListCache(cache, firstKey, true)
+  }
+  const firstKeyRef = useRef(firstKey)
+  firstKeyRef.current = firstKey
 
   const { data, error, setSize, isLoading, isValidating, mutate } = useSWRInfinite<ArticlesResponse>(
     getKey,
     fetcher,
     {
-      // The global SWRConfig disables revalidateIfStale/onMount to avoid
-      // refetching on every navigation. For the article list that caused stale
-      // lists to persist (new articles not appearing until a full page reload),
-      // so opt back in here: on (re)mount, refresh the first page to pull in new
-      // articles. Only page 1 is revalidated (revalidateAll defaults to false),
-      // and revalidateOnFocus stays off, so this stays cheap and non-janky.
-      revalidateFirstPage: true,
-      revalidateOnMount: true,
-      revalidateIfStale: true,
+      // Loading further pages must never touch pages that are already loaded
+      // (they would shift under the user). The global SWRConfig already
+      // disables revalidateIfStale/onMount/onFocus; an infinite list therefore
+      // only fetches when it has no data (fresh entry above) or when asked to
+      // via refreshList(). New articles appear on the next entry, pull-to-refresh
+      // or reload.
+      revalidateFirstPage: false,
+      // Re-entering a list within the (global 5 s) deduping window must fetch
+      // again instead of reusing the previous visit's finished request.
+      dedupingInterval: 0,
     },
   )
 
+  /** Reload the list from page 1 (pull-to-refresh, finished feed fetch, retry). */
+  const refreshList = useCallback(async () => {
+    clearListCache(cache, firstKeyRef.current, false)
+    await setSize(1)
+  }, [cache, setSize])
+
   useImperativeHandle(ref, () => ({
-    revalidate: () => mutate(),
-  }), [mutate])
+    revalidate: () => { void refreshList() },
+  }), [refreshList])
 
-  // Identity of the currently displayed list. The component stays mounted
-  // across feed/category/label switches (the route's motion.div is keyed by
-  // page type, not pathname), so per-view state must be reset off this key
-  // rather than relying on unmount.
-  const viewKey = `${feedId ?? ''}|${categoryId ?? ''}|${labelId ?? ''}|${location.pathname}`
-
-  // Articles already read before this view was entered.
-  //
-  // On (re)entry the SWR cache still holds the previous response for this key,
-  // including articles that were read during an earlier visit. Rendering them
-  // flashes a stale list, and scroll restoration then lands the user at a
-  // bottom position belonging to a list that no longer exists. Snapshot those
-  // ids once per view and drop them from the rendered list. Articles read
-  // during *this* visit are not in the snapshot, so they stay in place and the
-  // list never shifts under the user mid-scroll.
-  //
-  // Only applies when the view opens at the top. When a scroll position was
-  // saved for this path the user is resuming mid-list, and that offset belongs
-  // to the cached list *including* its read articles. Dropping them shortens
-  // the document, the browser clamps scrollY to the new maximum, and the user
-  // is thrown to the end of the list — which the bottom safety net below then
-  // used to read as "scrolled past everything".
-  const staleReadRef = useRef<{ key: string; ids: Set<number> } | null>(null)
-  if (data && staleReadRef.current?.key !== viewKey) {
-    const resuming = getSavedScrollPosition(location.pathname) > 0
-    staleReadRef.current = {
-      key: viewKey,
-      ids: resuming
-        ? new Set<number>()
-        : new Set(data.flatMap(p => p.articles).filter(a => a.seen_at).map(a => a.id)),
+  // A finished background fetch may have produced new articles: refresh only
+  // when the user is at the top, so a scrolled list never shifts.
+  useEffect(() => {
+    const onStale = () => {
+      if (window.scrollY <= STALE_REFRESH_MAX_SCROLL) void refreshList()
     }
-  }
+    window.addEventListener(LISTS_STALE_EVENT, onStale)
+    return () => window.removeEventListener(LISTS_STALE_EVENT, onStale)
+  }, [refreshList])
 
-  const unreadFocused = unreadOnly || (isLabel && labelUnreadOnly === 'on')
+  // Self-heal: no data, no error and nothing in flight would leave the list
+  // blank forever (e.g. a fetch SWR discarded because the key was mutated
+  // meanwhile). Retry once per list.
+  const healedKeyRef = useRef<string | null>(null)
+  // Each entry gets its own retry, including coming back to the same list
+  useEffect(() => { healedKeyRef.current = null }, [firstKey])
+  useEffect(() => {
+    if (data === undefined && !error && !isValidating && !isLoading && healedKeyRef.current !== firstKey) {
+      healedKeyRef.current = firstKey
+      void mutate()
+    }
+  }, [data, error, isValidating, isLoading, firstKey, mutate])
 
+  // Flatten pages and dedupe by id (belt and braces against overlapping pages).
   const articles = useMemo(() => {
-    const all = data ? data.flatMap(page => page.articles) : []
-    const stale = staleReadRef.current?.ids
-    if (!unreadFocused || !stale?.size) return all
-    return all.filter(a => !stale.has(a.id))
-    // viewKey is not read in the body but staleReadRef is rebuilt whenever it
-    // changes; without it here the memo would keep the previous view's filter.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, unreadFocused, viewKey])
+    if (!data) return []
+    const seen = new Set<number>()
+    const out: ArticleListItem[] = []
+    for (const page of data) {
+      for (const a of page.articles) {
+        if (seen.has(a.id)) continue
+        seen.add(a.id)
+        out.push(a)
+      }
+    }
+    return out
+  }, [data])
   const hasMore = data ? data[data.length - 1]?.has_more ?? false : false
   const isEmpty = data?.[0]?.articles.length === 0
   const totalAll = data?.[0]?.total_all
@@ -238,18 +282,11 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
       const article = articleMap.get(id)
       if (!article) return
       const next = !article.bookmarked_at
-      // Optimistic update on the list's SWR cache
-      void mutate(
-        (pages) => pages?.map(page => ({
-          ...page,
-          articles: page.articles.map(a =>
-            String(a.id) === id
-              ? { ...a, bookmarked_at: next ? new Date().toISOString() : null }
-              : a
-          ),
-        })),
-        { revalidate: false },
+      // Optimistic update on every cached list holding the article (aggregate and page entries)
+      const setBookmarked = (value: string | null) => patchCachedArticles(
+        cache, globalMutate, a => a.id === article.id, a => ({ ...a, bookmarked_at: value }),
       )
+      setBookmarked(next ? new Date().toISOString() : null)
       // Also update the by-url cache so an open overlay (article-detail) reflects
       // the change immediately. ArticleDetail keys its SWR off the article URL,
       // which is a separate cache from the list and would otherwise stay stale.
@@ -266,7 +303,7 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
         })
         .catch(() => {
           // Roll back on failure
-          void mutate()
+          setBookmarked(article.bookmarked_at)
           void globalMutate(byUrlKey)
         })
     },
@@ -332,20 +369,23 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
   // ---------------------------------------------------------------------------
   const [autoReadIds, setAutoReadIds] = useState<Set<number>>(() => new Set())
   const observerRef = useRef<IntersectionObserver | null>(null)
+  // Nodes observed at/below the header line at some point in this view.
+  const eligibleRef = useRef(new WeakSet<Element>())
   const batchQueue = useRef(new Set<number>())
   const flushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Track current isValidating and hasMore in refs so scheduleFlush can read
-  // them without becoming a dependency (which would recreate the callback).
-  const isValidatingRef = useRef(isValidating)
-  isValidatingRef.current = isValidating
-  const hasMoreRef = useRef(hasMore)
-  hasMoreRef.current = hasMore
+  // Keep the article lookup and the label whose unread count to adjust in refs
+  // so markRead (called from observer callbacks) always sees current values.
+  const articleByIdRef = useRef(new Map<number, ArticleListItem>())
+  articleByIdRef.current = useMemo(() => new Map(articles.map(a => [a.id, a])), [articles])
+  const countLabelIdRef = useRef<number | undefined>(undefined)
+  countLabelIdRef.current = isLabel && labelUnreadOnly === 'on' ? labelId : undefined
 
-  // Stable ref so flushBatch can call the latest mutate without it becoming a dependency
-  const mutateArticlesRef = useRef(mutate)
-  mutateArticlesRef.current = mutate
-
+  // The flush is not tied to the view it runs in. It runs on view change, when
+  // the hook is already bound to the *new* list, so patching through the bound
+  // mutate would hit the wrong key and make SWR discard that list's in-flight
+  // first fetch (blank list forever). Instead the seen_at patch is applied by
+  // article id to whichever cached lists hold data and contain those ids.
   const flushBatch = useCallback(() => {
     if (batchQueue.current.size === 0) return
     const ids = [...batchQueue.current]
@@ -354,33 +394,21 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
     const now = new Date().toISOString()
     markSeenOnServer(ids)
       .then(() => {
-        void globalMutate(
-          (key: string) => typeof key === 'string' && (key.startsWith('/api/feeds') || key.startsWith('/api/labels')),
-        )
-        void mutateArticlesRef.current(
-          (pages) => pages?.map(page => ({
-            ...page,
-            articles: page.articles.map(a =>
-              idSet.has(a.id) ? { ...a, seen_at: a.seen_at ?? now } : a
-            ),
-          })),
-          { revalidate: false },
+        patchCachedArticles(
+          cache,
+          globalMutate,
+          a => idSet.has(a.id) && a.seen_at == null,
+          a => ({ ...a, seen_at: now }),
         )
       })
       .catch(() => {})
-  }, [globalMutate])
+      .finally(() => settleReads(globalMutate, ids))
+  }, [globalMutate, cache])
 
   const scheduleFlush = useCallback(() => {
     if (flushTimerRef.current) return
     flushTimerRef.current = setTimeout(() => {
       flushTimerRef.current = null
-      // Defer the flush while a fetch is in flight OR more pages remain.
-      // Flushing between page fetches shrinks the server's unread total,
-      // causing has_more to go false prematurely on the next request.
-      if (isValidatingRef.current || hasMoreRef.current) {
-        scheduleFlush()
-        return
-      }
       flushBatch()
     }, BATCH_FLUSH_INTERVAL)
   }, [flushBatch])
@@ -394,9 +422,13 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
       return next
     })
     trackRead(articleId)
+    const article = articleByIdRef.current.get(articleId)
+    if (article && article.seen_at == null) {
+      applyOptimisticRead(globalMutate, article, countLabelIdRef.current)
+    }
     batchQueue.current.add(articleId)
     scheduleFlush()
-  }, [scheduleFlush])
+  }, [scheduleFlush, globalMutate])
 
   // Stable ref so the observer callback always sees the latest markRead
   const markReadRef = useRef(markRead)
@@ -420,22 +452,37 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
     const headerEl = document.querySelector('[data-header]') as HTMLElement | null
     const headerH = headerEl ? `${headerEl.offsetHeight}px` : '48px'
 
+    // The huge positive bottom margin makes everything below the header line
+    // count as intersecting, so a node becomes "eligible" as soon as it is seen
+    // at/below the line and is marked only on a later transition to above it.
     const observer = new IntersectionObserver(
       entries => {
         for (const entry of entries) {
           const el = entry.target as HTMLElement
+          // Nodes removed from the DOM report isIntersecting=false with an
+          // all-zero rect, which would look like "scrolled above the header".
+          if (!el.isConnected) continue
+          const rect = entry.boundingClientRect
+          if (rect.width === 0 && rect.height === 0) continue
+
+          if (entry.isIntersecting) {
+            eligibleRef.current.add(el)
+            continue
+          }
+          // A node that mounted already above the line (prepended articles,
+          // scroll restoration, refetched page) was never seen below it.
+          if (!eligibleRef.current.has(el)) continue
+
           const articleId = Number(el.dataset.articleId)
           if (!articleId) continue
           if (el.dataset.articleUnread !== '1') continue
 
           const rootTop = entry.rootBounds?.top ?? 0
-          if (!entry.isIntersecting && entry.boundingClientRect.top < rootTop) {
-            markReadRef.current(articleId)
-          }
+          if (rect.top < rootTop) markReadRef.current(articleId)
         }
       },
       {
-        rootMargin: `-${headerH} 0px 0px 0px`,
+        rootMargin: `-${headerH} 0px ${EXPAND_BELOW_PX}px 0px`,
         threshold: [0, 1],
       },
     )
@@ -545,6 +592,8 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
 
       const nodes = list.querySelectorAll<HTMLElement>('[data-article-unread="1"]')
       nodes.forEach(node => {
+        // Only nodes that were actually seen in this view
+        if (!eligibleRef.current.has(node)) return
         const articleId = Number(node.dataset.articleId)
         if (articleId) markReadRef.current(articleId)
       })
@@ -568,7 +617,7 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
       }
       flushBatch()
     }
-  }, [feedId, categoryId, labelId, flushBatch])
+  }, [viewKey, flushBatch])
 
   // Flush immediately when the tab is backgrounded or the page is being hidden/unloaded.
   // On long lists scheduleFlush keeps deferring while hasMore stays true, so otherwise the
@@ -594,13 +643,23 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
     }
   }, [flushBatch])
 
-  // Reset autoReadIds, noFloor, showReadArticles, and keyboard focus when feed/category/label changes
+  // Reset per-view state (including inbox -> bookmarks style switches that
+  // keep feed/category/label unchanged) when the view changes.
   useEffect(() => {
     setAutoReadIds(new Set())
-    setNoFloor(false)
-    setShowReadArticles(false)
     setFocusedItemId(null)
-  }, [feedId, categoryId, labelId, setFocusedItemId])
+    eligibleRef.current = new WeakSet()
+    // React may keep DOM nodes of articles present in both lists; re-observe
+    // them so they get a fresh initial entry in the new view.
+    const io = observerRef.current
+    const list = listRef.current
+    if (io && list) {
+      list.querySelectorAll<HTMLElement>('[data-article-id]').forEach(node => {
+        io.unobserve(node)
+        io.observe(node)
+      })
+    }
+  }, [viewKey, setFocusedItemId])
 
   return (
     <main ref={listRef} role={!isGridLayout ? 'listbox' : undefined}>
@@ -611,8 +670,9 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
           if (result.error) toast.error(t('toast.fetchError', { name }))
           else if (result.totalNew > 0) toast.success(t('toast.fetchedArticles', { count: String(result.totalNew), name }))
           else toast(t('toast.noNewArticles', { name }))
+          await refreshList()
         } else {
-          await mutate()
+          await refreshList()
         }
       }} />}
 
@@ -620,17 +680,14 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
         <FeedMetricsBar feed={currentFeed} />
       )}
 
-      {/* Also show the skeleton when the cached list was fully filtered out as
-          stale-read and the fresh list is still in flight, so the view doesn't
-          flash empty before the new articles arrive. */}
-      {(isLoading || (articles.length === 0 && !isEmpty && isValidating)) && (
+      {isLoading && (
         <ArticleListSkeleton layout={layout} showThumbnails={displayConfig.showThumbnails} />
       )}
 
       {error && (
         <div className="text-center py-12">
           <p className="text-muted mb-2">{t('articles.loadError')}</p>
-          <button onClick={() => setSize(1)} className="text-accent text-sm">
+          <button onClick={() => { void refreshList() }} className="text-accent text-sm">
             {t('articles.retry')}
           </button>
         </div>
@@ -640,7 +697,7 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
         <div className="text-center py-12">
           <p className="text-muted mb-3">{t('articles.allRead')}</p>
           <button
-            onClick={() => setShowReadArticles(true)}
+            onClick={() => setShowReadFor(viewKey)}
             className="text-accent text-sm hover:underline"
           >
             {t('articles.showReadArticles')}
@@ -668,7 +725,7 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
               const result = await startFeedFetch(currentFeed.id)
               const name = currentFeed.name
               if (result.error) toast.error(t('toast.fetchError', { name }))
-              else if (result.totalNew > 0) { toast.success(t('toast.fetchedArticles', { count: String(result.totalNew), name })); void mutate() }
+              else if (result.totalNew > 0) { toast.success(t('toast.fetchedArticles', { count: String(result.totalNew), name })); void refreshList() }
               else toast(t('toast.noNewArticles', { name }))
             } : undefined}
           />
@@ -732,7 +789,7 @@ export const ArticleList = forwardRef<ArticleListHandle, object>(function Articl
       {!hasMore && hiddenByFloor > 0 && (
         <div className="text-center py-6">
           <button
-            onClick={() => setNoFloor(true)}
+            onClick={() => setNoFloorFor(viewKey)}
             className="text-accent text-sm hover:underline"
           >
             {t('articles.showOlder', { count: String(hiddenByFloor) })}

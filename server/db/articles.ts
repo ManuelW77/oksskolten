@@ -1,5 +1,7 @@
 import { getDb, runNamed, getNamed, allNamed } from './connection.js'
 import { updateArticleLabels } from './labels.js'
+import { shouldMuteNewArticle, unmuteArticle, isArticleMuted } from './muteRules.js'
+import { cursorCondition, type ListCursor } from '../lib/cursor.js'
 import type { Article, ArticleListItem, ArticleDetail } from './types.js'
 import type { MeiliArticleDoc } from '../search/client.js'
 import { syncArticleToSearch, deleteArticleFromSearch, deleteArticlesFromSearch, syncArticleScoreToSearch, syncArticleFiltersToSearch } from '../search/sync.js'
@@ -25,8 +27,9 @@ function buildMeiliDoc(id: number): MeiliArticleDoc | null {
            (seen_at IS NULL) AS is_unread,
            (liked_at IS NOT NULL) AS is_liked,
            (bookmarked_at IS NOT NULL) AS is_bookmarked
-    FROM articles WHERE id = ?
+    FROM articles WHERE id = ? AND muted_at IS NULL
   `).get(id) as MeiliArticleDoc | undefined
+  // Muted articles are not indexed (null when muted)
   return row ?? null
 }
 
@@ -69,6 +72,8 @@ function updateScoreDb(id: number): void {
 }
 
 function syncScoreToSearch(id: number): void {
+  // Partial updates would create incomplete documents for muted (unindexed) articles
+  if (isArticleMuted(id)) return
   const row = getDb().prepare('SELECT score FROM articles WHERE id = ?').get(id) as { score: number } | undefined
   if (row) syncArticleScoreToSearch(id, row.score)
 }
@@ -88,6 +93,11 @@ export function recalculateScores(): { updated: number } {
 
 // --- Article list queries ---
 
+/** Column the article list is ordered by (and keyset cursors are built from). */
+export function articleCursorField(opts: { liked?: boolean; read?: boolean }): 'liked_at' | 'read_at' | 'published_at' {
+  return opts.liked ? 'liked_at' : opts.read ? 'read_at' : 'published_at'
+}
+
 export function getArticles(opts: {
   feedId?: number
   categoryId?: number
@@ -99,6 +109,8 @@ export function getArticles(opts: {
   limit: number
   offset: number
   smartFloor?: boolean
+  /** Keyset cursor; when set, `offset` is ignored. Not supported with sort=score. */
+  cursor?: ListCursor
 }): { articles: ArticleListItem[]; total: number; totalWithoutFloor?: number } {
   const conditions: string[] = []
   const params: Record<string, unknown> = {}
@@ -176,9 +188,10 @@ export function getArticles(opts: {
     : undefined
 
   const where = conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : ''
+  const sortField = articleCursorField(opts)
   const orderBy = opts.sort === 'score'
     ? 'a.score DESC, a.published_at DESC'
-    : opts.liked ? 'a.liked_at DESC' : opts.read ? 'a.read_at DESC' : 'a.published_at DESC'
+    : `a.${sortField} DESC, a.id DESC`
 
   const totalRow = getNamed<{ cnt: number }>(`
     SELECT COUNT(*) AS cnt FROM active_articles a ${where}
@@ -189,16 +202,23 @@ export function getArticles(opts: {
     ? getNamed<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM active_articles a ${baseWhere}`, params).cnt
     : undefined
 
+  // The cursor condition only applies to the page query, never to the counts above.
+  const useCursor = opts.cursor != null && opts.sort !== 'score'
+  const pageParams: Record<string, unknown> = { ...params }
+  const pageWhere = useCursor
+    ? (where ? where + ' AND ' : 'WHERE ') + cursorCondition(`a.${sortField}`, 'a.id', opts.cursor!, pageParams)
+    : where
+
   const articles = allNamed<ArticleListItem>(`
     SELECT a.id, a.feed_id, f.name AS feed_name,
            a.title, a.url, a.published_at, a.lang, a.summary, a.excerpt, a.og_image, a.seen_at, a.read_at, a.bookmarked_at, a.liked_at,
            a.score
     FROM active_articles a
     JOIN feeds f ON a.feed_id = f.id
-    ${where}
+    ${pageWhere}
     ORDER BY ${orderBy}
     LIMIT @_limit OFFSET @_offset
-  `, { ...params, _limit: Number(opts.limit), _offset: Number(opts.offset) })
+  `, { ...pageParams, _limit: Number(opts.limit), _offset: useCursor ? 0 : Number(opts.offset) })
 
   return { articles, total, ...(totalWithoutFloor != null && totalWithoutFloor > total ? { totalWithoutFloor } : {}) }
 }
@@ -212,7 +232,7 @@ export function getArticleByUrl(url: string): ArticleDetail | undefined {
            a.full_text, a.full_text_is_excerpt, a.full_text_translated, a.translated_lang, a.seen_at, a.read_at, a.bookmarked_at, a.liked_at,
            a.images_archived_at,
            (SELECT COUNT(*) FROM article_similarities WHERE article_id = a.id) AS similar_count
-    FROM active_articles a
+    FROM unpurged_articles a
     JOIN feeds f ON a.feed_id = f.id
     WHERE a.url = ?
   `)
@@ -243,7 +263,7 @@ export function getArticleById(id: number): ArticleDetail | undefined {
            a.full_text, a.full_text_is_excerpt, a.full_text_translated, a.translated_lang, a.seen_at, a.read_at, a.bookmarked_at, a.liked_at,
            a.images_archived_at,
            (SELECT COUNT(*) FROM article_similarities WHERE article_id = a.id) AS similar_count
-    FROM active_articles a
+    FROM unpurged_articles a
     JOIN feeds f ON a.feed_id = f.id
     WHERE a.id = ?
   `).get(id) as ArticleDetail | undefined
@@ -263,7 +283,7 @@ export function markArticleSeen(
     return getDb().prepare('SELECT seen_at, read_at FROM articles WHERE id = ?').get(id) as { seen_at: string | null; read_at: string | null } | undefined
   })()
   if (!seen) syncScoreToSearch(id)
-  syncArticleFiltersToSearch([{ id, is_unread: !seen }])
+  if (!isArticleMuted(id)) syncArticleFiltersToSearch([{ id, is_unread: !seen }])
   if (!row) return undefined
   return { seen_at: row.seen_at, read_at: row.read_at }
 }
@@ -275,7 +295,7 @@ export function markArticlesSeen(ids: number[]): { updated: number } {
     `UPDATE articles SET seen_at = datetime('now') WHERE id IN (${placeholders}) AND seen_at IS NULL`,
   ).run(...ids)
   if (result.changes > 0) {
-    syncArticleFiltersToSearch(ids.map(id => ({ id, is_unread: false })))
+    syncArticleFiltersToSearch(indexedIds(ids).map(id => ({ id, is_unread: false })))
   }
   return { updated: result.changes }
 }
@@ -305,6 +325,8 @@ export function markArticleLiked(
     updateScoreDb(id)
     return getDb().prepare('SELECT liked_at FROM articles WHERE id = ?').get(id) as { liked_at: string | null } | undefined
   })()
+  // Liked articles are exempt from muting
+  if (liked) unmuteArticle(id)
   syncScoreToSearch(id)
   syncArticleFiltersToSearch([{ id, is_liked: liked }])
   if (!row) return undefined
@@ -329,6 +351,8 @@ export function markArticleBookmarked(
     updateScoreDb(id)
     return getDb().prepare('SELECT bookmarked_at FROM articles WHERE id = ?').get(id) as { bookmarked_at: string | null } | undefined
   })()
+  // Bookmarked articles are exempt from muting
+  if (bookmarked) unmuteArticle(id)
   syncScoreToSearch(id)
   syncArticleFiltersToSearch([{ id, is_bookmarked: bookmarked }])
   if (!row) return undefined
@@ -351,7 +375,7 @@ export function recordArticleRead(
     return getDb().prepare('SELECT seen_at, read_at FROM articles WHERE id = ?').get(id) as { seen_at: string | null; read_at: string | null } | undefined
   })()
   syncScoreToSearch(id)
-  syncArticleFiltersToSearch([{ id, is_unread: false }])
+  if (!isArticleMuted(id)) syncArticleFiltersToSearch([{ id, is_unread: false }])
   return row ? { seen_at: row.seen_at, read_at: row.read_at } : undefined
 }
 
@@ -370,10 +394,13 @@ export function insertArticle(data: {
   og_image?: string | null
   last_error?: string | null
 }): number {
+  // Muted on arrival: hidden from lists, not indexed, no labels, no similarity.
+  const muted = shouldMuteNewArticle(data.feed_id, data.title)
   const info = runNamed(`
-    INSERT INTO articles (feed_id, category_id, title, url, published_at, lang, full_text, full_text_is_excerpt, full_text_translated, translated_lang, summary, excerpt, og_image, last_error)
-    VALUES (@feed_id, (SELECT category_id FROM feeds WHERE id = @feed_id), @title, @url, @published_at, @lang, @full_text, @full_text_is_excerpt, @full_text_translated, @translated_lang, @summary, @excerpt, @og_image, @last_error)
+    INSERT INTO articles (feed_id, category_id, title, url, published_at, lang, full_text, full_text_is_excerpt, full_text_translated, translated_lang, summary, excerpt, og_image, last_error, muted_at)
+    VALUES (@feed_id, (SELECT category_id FROM feeds WHERE id = @feed_id), @title, @url, @published_at, @lang, @full_text, @full_text_is_excerpt, @full_text_translated, @translated_lang, @summary, @excerpt, @og_image, @last_error, CASE WHEN @muted THEN datetime('now') END)
   `, {
+    muted: muted ? 1 : 0,
     feed_id: data.feed_id,
     title: data.title,
     url: data.url,
@@ -389,6 +416,7 @@ export function insertArticle(data: {
     last_error: data.last_error ?? null,
   })
   const articleId = info.lastInsertRowid as number
+  if (muted) return articleId
   updateArticleLabels(articleId)
   const doc = buildMeiliDoc(articleId)
   if (doc) syncArticleToSearch(doc)
@@ -468,6 +496,7 @@ export function getArticlesNeedingRefresh(
     FROM articles
     WHERE feed_id = ?
       AND purged_at IS NULL
+      AND muted_at IS NULL
       AND length(coalesce(trim(full_text), '')) < ?
       AND (last_refresh_attempt_at IS NULL OR datetime(last_refresh_attempt_at) < ${REFRESH_ATTEMPT_BACKOFF})
   `).all(feedId, minLength) as { id: number; url: string; full_text: string | null }[]
@@ -487,12 +516,24 @@ export function countStaleArticlesByFeed(feedId: number, minLength: number): num
     FROM articles
     WHERE feed_id = ?
       AND purged_at IS NULL
+      AND muted_at IS NULL
       AND length(coalesce(trim(full_text), '')) < ?
       AND (last_refresh_attempt_at IS NULL OR datetime(last_refresh_attempt_at) < ${REFRESH_ATTEMPT_BACKOFF})
   `).get(feedId, minLength) as { n: number }
   return row.n
 }
 
+/** Keep only ids that are present in the search index (i.e. not muted/purged). */
+function indexedIds(ids: number[]): number[] {
+  if (ids.length === 0) return ids
+  const ph = ids.map(() => '?').join(',')
+  return (getDb().prepare(`SELECT id FROM active_articles WHERE id IN (${ph})`).all(...ids) as { id: number }[]).map(r => r.id)
+}
+
+/**
+ * URL dedup deliberately reads the base table: purged AND muted rows must keep
+ * counting as existing so they are not refetched and reinserted.
+ */
 export function getExistingArticleUrls(urls: string[]): Set<string> {
   if (urls.length === 0) return new Set()
   const normalized = urls.map(normalizeUrl)

@@ -113,3 +113,21 @@ export interface Label {
 export interface LabelWithCount extends Label {
   article_count: number
 }
+
+export interface MuteRuleWithCount {
+  id: number
+  pattern: string
+  /** 1 = whole words only, 0 = substring */
+  whole_word: number
+  /** null = all feeds */
+  feed_id: number | null
+  created_at: string
+  /** Currently muted articles this rule matches */
+  muted_count: number
+}
+
+export interface MuteRulePreview {
+  count: number
+  unread_count: number
+  samples: string[]
+}

@@ -38,6 +38,8 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { dataPath } from '../paths.js'
 import { NumericIdParams, parseOrBadRequest } from '../lib/validation.js'
+import { decodeCursor, encodeCursor, cursorFromRow, type ListCursor } from '../lib/cursor.js'
+import { articleCursorField } from '../db/articles.js'
 
 function getTranslateTargetLang(): string {
   return getSetting('translate.target_lang') || getSetting('general.language') || DEFAULT_LANGUAGE
@@ -66,6 +68,7 @@ const ArticlesQuery = z.object({
   no_floor: z.string().optional(),
   limit: coerceOptionalNumber,
   offset: coerceOptionalNumber,
+  cursor: z.string().optional(),
 })
 
 const SearchQuery = z.object({
@@ -214,6 +217,15 @@ function formatUsage(result: AiTextResult) {
 export async function articleRoutes(api: FastifyInstance): Promise<void> {
   api.get('/api/articles', async (request, reply) => {
     const query = ArticlesQuery.parse(request.query)
+    let cursor: ListCursor | undefined
+    if (query.cursor) {
+      try {
+        cursor = decodeCursor(query.cursor)
+      } catch {
+        reply.status(400).send({ error: 'Invalid cursor' })
+        return
+      }
+    }
     const limit = Math.min(Math.max(query.limit || DEFAULT_ARTICLE_LIMIT, 1), MAX_ARTICLE_LIMIT)
     const offset = Math.max(query.offset || 0, 0)
     const feedId = query.feed_id ?? undefined
@@ -230,19 +242,24 @@ export async function articleRoutes(api: FastifyInstance): Promise<void> {
     // Fetch limit+1 to determine has_more without relying on a live total count.
     // This prevents a race condition where auto-mark-read shrinks the total between
     // page fetches, causing has_more to go false prematurely (offset + count < shrunkTotal).
-    const { articles: articlesWithExtra, total, totalWithoutFloor } = getArticles({ feedId, categoryId, unread, bookmarked, liked, read, sort, limit: limit + 1, offset, smartFloor })
+    const { articles: articlesWithExtra, total, totalWithoutFloor } = getArticles({ feedId, categoryId, unread, bookmarked, liked, read, sort, limit: limit + 1, offset, smartFloor, cursor })
     const hasMore = articlesWithExtra.length > limit
     const articles = hasMore ? articlesWithExtra.slice(0, limit) : articlesWithExtra
 
     // When unread filter yields 0 results, return total article count (without unread filter)
     // so the UI can distinguish "no articles" from "all read"
     let totalAll: number | undefined
-    if (unread && total === 0 && offset === 0) {
+    if (unread && total === 0 && offset === 0 && !cursor) {
       const allResult = getArticles({ feedId, categoryId, limit: 0, offset: 0 })
       totalAll = allResult.total
     }
 
-    reply.send({ articles, total, has_more: hasMore, ...(totalWithoutFloor != null ? { total_without_floor: totalWithoutFloor } : {}), ...(totalAll != null ? { total_all: totalAll } : {}) })
+    // Keyset cursor for the next page (not for sort=score, which stays offset-only)
+    const nextCursor = hasMore && !sort && articles.length > 0
+      ? encodeCursor(cursorFromRow(articles[articles.length - 1] as unknown as { id: number } & Record<string, unknown>, articleCursorField({ liked, read })))
+      : undefined
+
+    reply.send({ articles, total, has_more: hasMore, ...(nextCursor ? { next_cursor: nextCursor } : {}), ...(totalWithoutFloor != null ? { total_without_floor: totalWithoutFloor } : {}), ...(totalAll != null ? { total_all: totalAll } : {}) })
   })
 
   api.get('/api/articles/search', async (request, reply) => {
@@ -332,7 +349,7 @@ export async function articleRoutes(api: FastifyInstance): Promise<void> {
           return
         }
         const moved = getDb().transaction(() => {
-          getDb().prepare('UPDATE articles SET feed_id = ?, category_id = NULL WHERE id = ?').run(clipFeed.id, existing.id)
+          getDb().prepare('UPDATE articles SET feed_id = ?, category_id = NULL, muted_at = NULL WHERE id = ?').run(clipFeed.id, existing.id)
           return getArticleById(existing.id)
         })()
         // Sync clip move to Meilisearch (best-effort, outside transaction)

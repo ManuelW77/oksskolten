@@ -140,6 +140,7 @@ CREATE TABLE articles (
   bookmarked_at   TEXT,                               -- Bookmark timestamp
   liked_at        TEXT,                               -- Like timestamp
   images_archived_at TEXT,                            -- Image archive completion timestamp
+  muted_at        TEXT,                               -- Set when a mute rule hides the article (NULL = visible)
   score           REAL NOT NULL DEFAULT 0,             -- Engagement × time-decay score (periodic Cron update + immediate update on action)
   category_id     INTEGER REFERENCES categories(id) ON DELETE SET NULL, -- Denormalized feed category (for fast category-based sorting)
   created_at      TEXT NOT NULL DEFAULT (datetime('now'))
@@ -159,9 +160,21 @@ CREATE INDEX idx_articles_category_score ON articles(category_id, score DESC);
 
 -- Hot-path indexes (0014): shaped to serve ORDER BY / covering reads directly,
 -- since base-table row reads traverse full_text overflow pages.
-CREATE INDEX idx_articles_seen_published ON articles(seen_at, published_at DESC, purged_at);          -- unread list
-CREATE INDEX idx_articles_active_score_published ON articles(score DESC, published_at DESC) WHERE purged_at IS NULL; -- score-sorted list
-CREATE INDEX idx_articles_feed_counts ON articles(feed_id, seen_at, published_at, fetched_at, purged_at); -- sidebar per-feed aggregates (covering)
+CREATE INDEX idx_articles_seen_published ON articles(seen_at, published_at DESC, purged_at, muted_at);          -- unread list
+CREATE INDEX idx_articles_active_score_published ON articles(score DESC, published_at DESC) WHERE purged_at IS NULL AND muted_at IS NULL; -- score-sorted list
+CREATE INDEX idx_articles_feed_counts ON articles(feed_id, seen_at, published_at, fetched_at, purged_at, muted_at); -- sidebar per-feed aggregates (covering)
+
+-- Mute rules (0016): the other idx_articles_active_* partial indexes were re-created with
+-- `WHERE purged_at IS NULL AND muted_at IS NULL`, idx_articles_purged_at became idx_articles_purged_muted(purged_at, muted_at)
+
+-- Mute rules: hide articles whose title contains the pattern (matching happens in application code)
+CREATE TABLE mute_rules (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  pattern     TEXT NOT NULL,                          -- Words/phrase as typed (trimmed), matched literally
+  whole_word  INTEGER NOT NULL DEFAULT 1,             -- 1=letter/digit boundaries, 0=substring
+  feed_id     INTEGER REFERENCES feeds(id) ON DELETE CASCADE, -- NULL = all feeds
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE settings (
   key   TEXT PRIMARY KEY,
@@ -235,6 +248,8 @@ CREATE INDEX idx_similarities_similar_to ON article_similarities(similar_to_id);
 - Feeds with `requires_js_challenge = 1` route all HTTP requests (RSS fetch and article body fetch) through FlareSolverr. This flag is automatically set when bot verification (e.g., Cloudflare 403) is detected during feed registration
 - `etag` / `last_modified` / `last_content_hash` are cache metadata for bandwidth optimization. Conditional HTTP requests (304 responses) and content hash comparison allow skipping XML parsing for unchanged feeds
 - `next_check_at` / `check_interval` are used for adaptive refresh interval scheduling. The maximum value is chosen from three signals: HTTP `Cache-Control` / `Expires`, RSS `<ttl>`, and article update frequency, then clamped to the range of 15 minutes to 4 hours. On notModified, the previous interval stored in `check_interval` is reused. The datetime format is compatible with `strftime('%Y-%m-%dT%H:%M:%SZ')` (no milliseconds)
+- Views: `unpurged_articles` (`purged_at IS NULL`) is used for opening an article by direct link; `active_articles` (`purged_at IS NULL AND muted_at IS NULL`) is what lists, counts, search, labels and similarity read. Muted rows stay in `articles`, so URL dedup (`getExistingArticleUrls`) still sees them and retention still purges them; retry/refresh queries skip them
+- Mute rules: `muted_at` is set on insert and by re-evaluation on rule create/update/delete. Bookmarked, liked and clip-feed articles are never muted. Matching lives in `shared/muteRules.ts` (NFC + lower-case + collapsed whitespace, literal pattern, `\p{L}\p{N}` word boundaries)
 - `feeds.type = 'clip'` denotes the clip-only feed (singleton). It is excluded from Cron fetching. See [80_feature_clip.md](./80_feature_clip.md) for details
 - When a conversation is deleted, its associated messages are automatically removed via `ON DELETE CASCADE`. When an article is deleted, the `article_id` of associated conversations is set to NULL via `ON DELETE SET NULL`
 

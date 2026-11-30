@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, act } from '@testing-library/react'
 import { MemoryRouter, Routes, Route, Outlet } from 'react-router-dom'
 import { LocaleContext } from '../../lib/i18n'
 import { KeyboardNavigationProvider } from '../../contexts/keyboard-navigation-context'
@@ -22,8 +22,16 @@ let swrInfiniteReturn: any = {
 // Control useSWR return value for /api/feeds
 let swrFeedsData: any = undefined
 
+// Last arguments the component passed to useSWRInfinite
+let lastInfiniteArgs: { getKey: (i: number, prev: any) => string | null; options: any } | null = null
+const swrCache = new Map<string, any>()
+const globalMutateMock = vi.fn()
+
 vi.mock('swr/infinite', () => ({
-  default: () => swrInfiniteReturn,
+  default: (getKey: any, _fetcher: unknown, options: any) => {
+    lastInfiniteArgs = { getKey, options }
+    return swrInfiniteReturn
+  },
 }))
 
 vi.mock('swr', async () => {
@@ -34,7 +42,7 @@ vi.mock('swr', async () => {
       if (key === '/api/feeds') return { data: swrFeedsData }
       return { data: undefined }
     },
-    useSWRConfig: () => ({ mutate: vi.fn() }),
+    useSWRConfig: () => ({ mutate: globalMutateMock, cache: swrCache }),
   }
 })
 
@@ -50,6 +58,9 @@ vi.mock('../../lib/fetcher', () => ({
 vi.mock('../../lib/markSeenWithQueue', () => ({
   markSeenOnServer: vi.fn(() => Promise.resolve()),
 }))
+
+import { markSeenOnServer } from '../../lib/markSeenWithQueue'
+import { resetUnreadCountState } from '../../lib/unreadCounts'
 
 vi.mock('../../lib/readTracker', () => ({
   trackRead: vi.fn(),
@@ -116,6 +127,49 @@ vi.mock('sonner', () => ({
 }))
 
 import { ArticleList } from './article-list'
+import { useNavigate } from 'react-router-dom'
+
+let navigateProbe: (to: string) => void = () => {}
+function NavigatorProbe() {
+  const navigate = useNavigate()
+  navigateProbe = (to: string) => { void navigate(to) }
+  return null
+}
+
+// Controllable IntersectionObserver: records instances so tests can deliver entries.
+class MockIntersectionObserver {
+  callback: (entries: any[]) => void
+  options: any
+  observed = new Set<Element>()
+  constructor(cb: (entries: any[]) => void, options?: any) {
+    this.callback = cb
+    this.options = options
+    ioInstances.push(this)
+  }
+  observe = (el: Element) => { this.observed.add(el) }
+  unobserve = (el: Element) => { this.observed.delete(el) }
+  disconnect = () => { this.observed.clear() }
+}
+const ioInstances: MockIntersectionObserver[] = []
+
+/** Deliver an entry for an article node to the read-tracking observer (the one with a rootMargin). */
+function deliverEntry(articleId: number, entry: { isIntersecting: boolean; top: number; height?: number; width?: number }) {
+  const el = document.querySelector(`[data-article-id="${articleId}"]`) as HTMLElement
+  const io = ioInstances.find(i => i.options?.rootMargin?.includes('-'))!
+  const height = entry.height ?? 100
+  const width = entry.width ?? 600
+  act(() => {
+    io.callback([{
+      target: el,
+      isIntersecting: entry.isIntersecting,
+      boundingClientRect: { top: entry.top, height, width, bottom: entry.top + height },
+      rootBounds: { top: 48 },
+    }])
+  })
+}
+
+const VISIBLE = { isIntersecting: true, top: 300 }
+const ABOVE = { isIntersecting: false, top: -400 }
 
 function makeArticle(overrides: Partial<ArticleListItem> = {}): ArticleListItem {
   return {
@@ -190,14 +244,13 @@ describe('ArticleList', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     swrFeedsData = undefined
+    swrCache.clear()
+    lastInfiniteArgs = null
+    resetUnreadCountState()
+    ioInstances.length = 0
     mockSettings.autoMarkRead = 'off' as any
     // Stub IntersectionObserver for tests that enable autoMarkRead
-    vi.stubGlobal('IntersectionObserver', class {
-      constructor() {}
-      observe = vi.fn()
-      unobserve = vi.fn()
-      disconnect = vi.fn()
-    })
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver)
     // Reset to loading state
     swrInfiniteReturn = {
       data: undefined,
@@ -495,6 +548,7 @@ describe('ArticleList', () => {
       setScrollGeometry({ scrollHeight: 2000, innerHeight: 800, scrollY: 0 })
 
       renderArticleList()
+      deliverEntry(2, VISIBLE) // seen in this view, so the safety net may mark it
       // Not at the bottom yet — the last article stays unread.
       expect(document.querySelector('[data-article-id="2"]')?.getAttribute('data-article-unread')).toBe('1')
 
@@ -510,6 +564,7 @@ describe('ArticleList', () => {
       setScrollGeometry({ scrollHeight: 2000, innerHeight: 800, scrollY: 0 })
 
       renderArticleList()
+      deliverEntry(2, VISIBLE) // seen in this view, so the safety net may mark it
 
       // Browser leaves the page a sub-pixel short of the true bottom — the very
       // case that kept the last article stuck as unread.
@@ -581,6 +636,7 @@ describe('ArticleList', () => {
       setScrollGeometry({ scrollHeight: 4000, innerHeight: 800, scrollY: 1200 })
 
       renderArticleList()
+      deliverEntry(2, VISIBLE) // seen in this view, so the safety net may mark it
 
       // List shrinks; scrollY is clamped to the new bottom.
       setScrollGeometry({ scrollHeight: 2000, innerHeight: 800, scrollY: 1200 })
@@ -616,87 +672,208 @@ describe('ArticleList', () => {
     })
   })
 
-  describe('stale read articles on view entry', () => {
-    it('hides articles that were already read when an unread-only view is entered', () => {
-      swrInfiniteReturn = {
-        data: [{
-          articles: [
-            makeArticle({ id: 1, title: 'Read Earlier', seen_at: '2026-01-01' }),
-            makeArticle({ id: 2, title: 'New Article', seen_at: null }),
-          ],
-          total: 2,
-          has_more: false,
-        }],
-        error: undefined,
-        size: 1,
-        setSize: vi.fn(),
-        isLoading: false,
-        isValidating: false,
-        mutate: vi.fn(),
-      }
+  describe('safety net eligibility', () => {
+    it('does not mark a node that was never observed at/below the header line', () => {
+      mockSettings.autoMarkRead = 'on' as any
+      swrInfiniteReturn.data = [{ articles: [makeArticle({ id: 2, seen_at: null })], total: 1, has_more: false }]
+      swrInfiniteReturn.isLoading = false
+      Object.defineProperty(document.documentElement, 'scrollHeight', { value: 2000, configurable: true })
+      Object.defineProperty(window, 'innerHeight', { value: 800, configurable: true, writable: true })
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true })
+      renderArticleList()
+      Object.defineProperty(window, 'scrollY', { value: 1200, configurable: true, writable: true })
+      fireEvent.wheel(window)
+      fireEvent.scroll(window)
+      expect(document.querySelector('[data-article-id="2"]')?.getAttribute('data-article-unread')).toBe('1')
+    })
+  })
 
+  describe('auto-mark-read: IntersectionObserver', () => {
+    function listWith(...ids: number[]) {
+      mockSettings.autoMarkRead = 'on' as any
+      swrInfiniteReturn = {
+        ...swrInfiniteReturn,
+        data: [{ articles: ids.map(id => makeArticle({ id, url: `https://example.com/${id}`, feed_id: 7 })), total: ids.length, has_more: false }],
+        isLoading: false,
+      }
+      renderArticleList()
+    }
+    const isUnread = (id: number) => document.querySelector(`[data-article-id="${id}"]`)?.getAttribute('data-article-unread') === '1'
+
+    it('uses a large positive bottom rootMargin so everything below the line intersects', () => {
+      listWith(1)
+      const io = ioInstances.find(i => i.options?.rootMargin?.includes('-'))!
+      expect(io.options.rootMargin).toMatch(/ 100000px /)
+    })
+
+    it('marks a node when it moves from below to above the header line', () => {
+      listWith(1)
+      deliverEntry(1, VISIBLE)
+      expect(isUnread(1)).toBe(true)
+      deliverEntry(1, ABOVE)
+      expect(isUnread(1)).toBe(false)
+    })
+
+    it('does not mark a node whose first entry is already above the line (prepended / restored)', () => {
+      listWith(1)
+      deliverEntry(1, ABOVE)
+      expect(isUnread(1)).toBe(true)
+    })
+
+    it('ignores entries with an all-zero rect', () => {
+      listWith(1)
+      deliverEntry(1, VISIBLE)
+      deliverEntry(1, { isIntersecting: false, top: 0, height: 0, width: 0 })
+      expect(isUnread(1)).toBe(true)
+    })
+
+    it('ignores entries of nodes that are no longer connected', () => {
+      listWith(1)
+      deliverEntry(1, VISIBLE)
+      const el = document.querySelector('[data-article-id="1"]') as HTMLElement
+      const io = ioInstances.find(i => i.options?.rootMargin?.includes('-'))!
+      Object.defineProperty(el, 'isConnected', { value: false, configurable: true })
+      act(() => {
+        io.callback([{ target: el, isIntersecting: false, boundingClientRect: { top: -400, height: 100, width: 600 }, rootBounds: { top: 48 } }])
+      })
+      expect(isUnread(1)).toBe(true)
+    })
+
+    it('resets eligibility when the view changes', () => {
+      mockSettings.autoMarkRead = 'on' as any
+      swrInfiniteReturn = { ...swrInfiniteReturn, data: [{ articles: [makeArticle({ id: 1 })], total: 1, has_more: false }], isLoading: false }
+      const view = render(
+        <MemoryRouter initialEntries={['/inbox']}>
+          <LocaleContext.Provider value={{ locale: 'en', setLocale: vi.fn() }}>
+            <NavigatorProbe />
+            <Routes>
+              <Route element={<OutletWrapper />}>
+                <Route path="*" element={<ArticleList />} />
+              </Route>
+            </Routes>
+          </LocaleContext.Provider>
+        </MemoryRouter>,
+      )
+      deliverEntry(1, VISIBLE)
+      act(() => { navigateProbe('/bookmarks') })
+      deliverEntry(1, ABOVE)
+      expect(isUnread(1)).toBe(true)
+      view.unmount()
+    })
+
+    it('optimistically decrements the feed unread count once per article and flushes in the background', async () => {
+      vi.useFakeTimers()
+      try {
+        listWith(1)
+        deliverEntry(1, VISIBLE)
+        deliverEntry(1, ABOVE)
+        // Feeds cache mutate with an updater function that never goes below zero
+        const call = globalMutateMock.mock.calls.find(c => c[0] === '/api/feeds')!
+        const updater = call[1] as (c: any) => any
+        const next = updater({ feeds: [{ id: 7, unread_count: 1 }, { id: 8, unread_count: 5 }] })
+        expect(next.feeds).toEqual([{ id: 7, unread_count: 0 }, { id: 8, unread_count: 5 }])
+        expect(updater({ feeds: [{ id: 7, unread_count: 0 }] }).feeds[0].unread_count).toBe(0)
+        expect(updater(undefined)).toBeUndefined()
+        const callsBefore = globalMutateMock.mock.calls.filter(c => c[0] === '/api/feeds').length
+
+        // Server flush after ~500 ms, even though has_more could be true on long lists
+        expect(markSeenOnServer).not.toHaveBeenCalled()
+        await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+        expect(markSeenOnServer).toHaveBeenCalledWith([1])
+        // After the flush settled with nothing pending, the counts are revalidated
+        const revalidations = globalMutateMock.mock.calls.filter(c => c[0] === '/api/feeds').length
+        expect(revalidations).toBeGreaterThan(callsBefore)
+        expect(globalMutateMock).toHaveBeenCalledWith('/api/labels')
+        expect(globalMutateMock).toHaveBeenCalledWith('/api/labels?unread=1')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('flushes even while more pages are available', async () => {
+      vi.useFakeTimers()
+      try {
+        listWith(1)
+        swrInfiniteReturn.data[0].has_more = true
+        deliverEntry(1, VISIBLE)
+        deliverEntry(1, ABOVE)
+        await act(async () => { await vi.advanceTimersByTimeAsync(500) })
+        expect(markSeenOnServer).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  describe('paging and list entry', () => {
+    it('does not revalidate loaded pages (revalidateFirstPage off, no revalidateOnMount)', () => {
       renderArticleList('/inbox')
-
-      expect(screen.queryByText('Read Earlier')).toBeNull()
-      expect(screen.getByText('New Article')).toBeTruthy()
+      expect(lastInfiniteArgs!.options.revalidateFirstPage).toBe(false)
+      expect(lastInfiniteArgs!.options.revalidateOnMount).toBeUndefined()
+      expect(lastInfiniteArgs!.options.revalidateIfStale).toBeUndefined()
     })
 
-    it('keeps showing read articles in views that are not unread-only', () => {
-      swrInfiniteReturn = {
-        data: [{
-          articles: [
-            makeArticle({ id: 1, title: 'Read Earlier', seen_at: '2026-01-01' }),
-            makeArticle({ id: 2, title: 'New Article', seen_at: null }),
-          ],
-          total: 2,
-          has_more: false,
-        }],
-        error: undefined,
-        size: 1,
-        setSize: vi.fn(),
-        isLoading: false,
-        isValidating: false,
-        mutate: vi.fn(),
-      }
+    it('uses offset for page 1 and the keyset cursor for later pages', () => {
+      renderArticleList('/inbox')
+      const { getKey } = lastInfiniteArgs!
+      expect(getKey(0, null)).toBe('/api/articles?unread=1&limit=20&offset=0')
+      expect(getKey(1, { articles: [], total: 1, has_more: true, next_cursor: 'abc' })).toBe('/api/articles?unread=1&limit=20&cursor=abc')
+      // Demo mode / old servers: no cursor, fall back to offset
+      expect(getKey(1, { articles: [], total: 1, has_more: true })).toBe('/api/articles?unread=1&limit=20&offset=20')
+      expect(getKey(2, { articles: [], total: 1, has_more: false })).toBeNull()
+    })
 
+    it('dedupes articles by id when flattening pages', () => {
+      swrInfiniteReturn = {
+        ...swrInfiniteReturn,
+        data: [
+          { articles: [makeArticle({ id: 1, title: 'Dup' })], total: 2, has_more: true },
+          { articles: [makeArticle({ id: 1, title: 'Dup' }), makeArticle({ id: 2, title: 'Two' })], total: 2, has_more: false },
+        ],
+        isLoading: false,
+      }
       renderArticleList('/history')
-
-      expect(screen.getByText('Read Earlier')).toBeTruthy()
-      expect(screen.getByText('New Article')).toBeTruthy()
+      expect(screen.getAllByText('Dup')).toHaveLength(1)
+      expect(screen.getByText('Two')).toBeTruthy()
     })
 
-    // Regression: resuming mid-list. The saved scroll offset belongs to the
-    // cached list including its read articles — filtering them out here would
-    // shorten the document and throw the user to the end of the list.
-    it('keeps read articles when returning to a saved scroll position', () => {
-      swrInfiniteReturn = {
-        data: [{
-          articles: [
-            makeArticle({ id: 1, title: 'Read Earlier', seen_at: '2026-01-01' }),
-            makeArticle({ id: 2, title: 'New Article', seen_at: null }),
-          ],
-          total: 2,
-          has_more: false,
-        }],
-        error: undefined,
-        size: 1,
-        setSize: vi.fn(),
-        isLoading: false,
-        isValidating: false,
-        mutate: vi.fn(),
-      }
+    it('drops the cached pages when a list is entered fresh', () => {
+      swrCache.set('/api/articles?unread=1&limit=20&offset=0', { data: {} })
+      swrCache.set('/api/articles?unread=1&limit=20&cursor=abc', { data: {} })
+      swrCache.set('$inf$/api/articles?unread=1&limit=20&offset=0', { data: [] })
+      swrCache.set('/api/articles?bookmarked=1&limit=20&offset=0', { data: {} })
+      renderArticleList('/inbox')
+      expect([...swrCache.keys()]).toEqual(['/api/articles?bookmarked=1&limit=20&offset=0'])
+    })
 
+    it('keeps the cache when resuming a saved scroll position', () => {
+      swrCache.set('/api/articles?unread=1&limit=20&offset=0', { data: {} })
+      swrCache.set('$inf$/api/articles?unread=1&limit=20&offset=0', { data: [] })
       Object.defineProperty(window, 'scrollY', { value: 1200, configurable: true, writable: true })
       saveScrollPosition('/inbox')
       try {
         renderArticleList('/inbox')
-
-        expect(screen.getByText('Read Earlier')).toBeTruthy()
-        expect(screen.getByText('New Article')).toBeTruthy()
+        expect(swrCache.size).toBe(2)
       } finally {
         Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true })
         saveScrollPosition('/inbox')
       }
+    })
+
+    it('self-heals once when there is no data, no error and nothing in flight', () => {
+      const mutate = vi.fn()
+      swrInfiniteReturn = { ...swrInfiniteReturn, data: undefined, error: undefined, isLoading: false, isValidating: false, mutate }
+      const view = renderArticleList('/inbox')
+      expect(mutate).toHaveBeenCalledTimes(1)
+      view.rerender(<div />)
+      expect(mutate).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not self-heal while loading', () => {
+      const mutate = vi.fn()
+      swrInfiniteReturn = { ...swrInfiniteReturn, isLoading: true, isValidating: true, mutate }
+      renderArticleList('/inbox')
+      expect(mutate).not.toHaveBeenCalled()
     })
   })
 

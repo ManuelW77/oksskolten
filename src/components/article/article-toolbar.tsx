@@ -1,7 +1,7 @@
 import { useNavigate } from 'react-router-dom'
 import { ActionChip } from '../ui/action-chip'
 import { ChatInlineTrigger } from '../chat/chat-inline'
-import { Bookmark, ThumbsUp, CloudUpload, CloudCheck, Trash2, Languages, Sparkles } from 'lucide-react'
+import { Bookmark, ThumbsUp, CloudUpload, CloudCheck, Trash2, Languages, Sparkles, EyeOff } from 'lucide-react'
 import { useI18n } from '../../lib/i18n'
 import type { ArticleDetail } from '../../../shared/types'
 
@@ -24,6 +24,7 @@ interface ArticleToolbarProps {
   onToggleLike: () => void
   onArchiveImages: () => void
   onDelete: () => void
+  onMute: () => void
 }
 
 export function ArticleToolbar({
@@ -45,6 +46,7 @@ export function ArticleToolbar({
   onToggleLike,
   onArchiveImages,
   onDelete,
+  onMute,
 }: ArticleToolbarProps) {
   const navigate = useNavigate()
   const { t } = useI18n()
@@ -91,6 +93,9 @@ export function ArticleToolbar({
           className="w-3.5 h-3.5"
           fill={isLiked ? 'currentColor' : 'none'}
         />
+      </ActionChip>
+      <ActionChip onClick={onMute} tooltip={t('article.muteWords')} aria-label={t('article.muteWords')}>
+        <EyeOff className="w-3.5 h-3.5" />
       </ActionChip>
       {article.imageArchivingEnabled && article.full_text && /(<img\s|!\[)/.test(article.full_text) && !article.images_archived_at && !archivingImages && (
         <ActionChip onClick={onArchiveImages} tooltip={t('article.archiveImages')}>
