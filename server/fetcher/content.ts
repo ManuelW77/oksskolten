@@ -110,7 +110,7 @@ export function hasReliableFullText(fullText: string | null | undefined, isExcer
 export function stripHeavyTags(html: string): string {
   // Keep JSON-LD (articleBody extraction in the worker); drop every other script
   let out = replaceElements(html, 'script', m =>
-    /\btype\s*=\s*["']?\s*application\/ld\+json/i.test(m.slice(0, m.indexOf('>'))) ? m : '')
+    /\btype\s{0,20}=\s{0,20}(?:["']\s{0,20})?application\/ld\+json/i.test(m.slice(0, Math.min(m.indexOf('>'), 4000))) ? m : '')
   out = replaceElements(out, 'style', () => '')
   out = replaceElements(out, 'svg', () => '')
   // Lazy-load fallback: <img placeholder><noscript><img real></noscript> -> <img real>

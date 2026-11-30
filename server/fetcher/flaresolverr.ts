@@ -108,7 +108,7 @@ async function doFetch(url: string, options?: FlareSolverrOptions): Promise<Flar
   try {
     // The browser service sits inside our network and callers fall back to it
     // when safeFetch throws, so it needs its own SSRF check.
-    await assertSafeUrl(url)
+    await assertSafeUrl(url, { requireResolvable: true })
     const payload: Record<string, unknown> = { cmd: 'request.get', url, maxTimeout: FLARESOLVERR_MAX_TIMEOUT }
     if (options?.waitForSelector) {
       payload.waitForSelector = options.waitForSelector
@@ -126,7 +126,8 @@ async function doFetch(url: string, options?: FlareSolverrOptions): Promise<Flar
     const data = await res.json() as FlareSolverrResponse
     if (data.solution?.status === 200 && data.solution.response) {
       // The browser follows redirects itself: discard anything that ended up internal
-      if (data.solution.url) await assertSafeUrl(data.solution.url)
+      // (a missing final URL is treated as unsafe)
+      await assertSafeUrl(data.solution.url, { requireResolvable: true })
       let body = data.solution.response
       // Chromium renders XML feeds as HTML with an XML viewer —
       // extract the raw XML from the embedded source element

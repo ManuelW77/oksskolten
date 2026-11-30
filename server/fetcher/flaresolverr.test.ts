@@ -5,7 +5,7 @@ const mockFetch = vi.fn()
 vi.stubGlobal('fetch', mockFetch)
 
 // Real DNS would make these tests slow and flaky; IP literals are still checked for real
-vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => ({ address: '93.184.216.34' })) }))
+vi.mock('node:dns/promises', () => ({ lookup: vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]) }))
 
 // Reset module between tests to clear internal cache
 beforeEach(() => {

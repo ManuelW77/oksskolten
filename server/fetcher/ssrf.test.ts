@@ -11,7 +11,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 beforeEach(() => {
   vi.clearAllMocks()
-  mockLookup.mockResolvedValue({ address: '93.184.216.34', family: 4 })
+  mockLookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }])
 })
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,36 @@ describe('assertSafeUrl', () => {
       await expect(assertSafeUrl(url)).rejects.toThrow('private IP')
     })
 
+    it.each([
+      'http://[::ffff:127.0.0.1]', 'http://[::ffff:192.168.1.1]', 'http://[::ffff:a00:1]', 'http://[::ffff:0:127.0.0.1]',
+      'http://[::127.0.0.1]', 'http://[64:ff9b::10.0.0.1]', 'http://[2002:c0a8:101::1]', 'http://[fec0::1]', 'http://[ff02::1]',
+      'http://[::]', 'http://0x7f000001', 'http://2130706433', 'http://0.1.2.3', 'http://100.64.0.1', 'http://198.18.0.1',
+      'http://224.0.0.1', 'http://255.255.255.255',
+    ])('blocks disguised or non-global address %s', async (url) => {
+      await expect(assertSafeUrl(url)).rejects.toThrow('private IP')
+    })
+
+    it.each([
+      'http://93.184.216.34', 'http://[2606:4700::1111]', 'http://[::ffff:93.184.216.34]', 'http://[64:ff9b::5db8:d822]',
+    ])('allows global address %s', async (url) => {
+      await expect(assertSafeUrl(url)).resolves.toBeUndefined()
+    })
+
+    it('blocks localhost with a trailing dot', async () => {
+      await expect(assertSafeUrl('http://localhost./')).rejects.toThrow('private hostname')
+    })
+
+    it('blocks a host when any resolved address is private', async () => {
+      mockLookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }, { address: '::ffff:10.0.0.1', family: 6 }])
+      await expect(assertSafeUrl('http://mixed.example.com')).rejects.toThrow('private IP')
+    })
+
+    it('fails closed on DNS errors only when asked to', async () => {
+      mockLookup.mockRejectedValue(new Error('ENOTFOUND'))
+      await expect(assertSafeUrl('http://nope.example.com')).resolves.toBeUndefined()
+      await expect(assertSafeUrl('http://nope.example.com', { requireResolvable: true })).rejects.toThrow('cannot be resolved')
+    })
+
     it('blocks IPv6 loopback [::1]', async () => {
       await expect(assertSafeUrl('http://[::1]')).rejects.toThrow('private IP')
     })
@@ -87,14 +117,14 @@ describe('assertSafeUrl', () => {
 
   describe('DNS resolution checks', () => {
     it('blocks hostname resolving to private IP', async () => {
-      mockLookup.mockResolvedValue({ address: '127.0.0.1', family: 4 })
+      mockLookup.mockResolvedValue([{ address: '127.0.0.1', family: 4 }])
       await expect(assertSafeUrl('http://evil.com')).rejects.toThrow(
         'resolves to private IP',
       )
     })
 
     it('allows hostname resolving to public IP', async () => {
-      mockLookup.mockResolvedValue({ address: '93.184.216.34', family: 4 })
+      mockLookup.mockResolvedValue([{ address: '93.184.216.34', family: 4 }])
       await expect(assertSafeUrl('http://example.com')).resolves.toBeUndefined()
     })
 

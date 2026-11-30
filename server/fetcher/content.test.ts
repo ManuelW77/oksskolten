@@ -597,4 +597,11 @@ describe('stripHeavyTags on hostile input', () => {
     stripHeavyTags(html)
     expect(performance.now() - start).toBeLessThan(2000)
   })
+
+  it('stays fast for a long whitespace run in a script tag', () => {
+    const start = performance.now()
+    stripHeavyTags(`<script type=${' '.repeat(1_000_000)}x></script>`)
+    stripHeavyTags(`<script ${'type= '.repeat(200_000)}></script>`)
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
 })
