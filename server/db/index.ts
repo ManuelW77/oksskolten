@@ -10,6 +10,6 @@ export { createApiKey, listApiKeys, deleteApiKey, validateApiKey } from './apiKe
 export type { ApiKey, ApiKeyCreated } from './apiKeys.js'
 export { insertSimilarity, getSimilarArticles, findReadSimilarArticle } from './similarities.js'
 export type { SimilarArticle } from './similarities.js'
-export { listMuteRules, getMuteRule, createMuteRule, updateMuteRule, deleteMuteRule, reevaluateMutes, listMuteRulesWithCounts, previewMuteRule, shouldMuteNewArticle, isArticleMuted, unmuteArticle, DuplicateMuteRuleError } from './muteRules.js'
-export type { MuteRuleRow, MuteRuleWithCount } from './muteRules.js'
+export { listMuteRules, getMuteRule, createMuteRule, updateMuteRule, deleteMuteRule, reevaluateMutes, listMuteRulesWithCounts, previewMuteRule, shouldMuteNewArticle, isArticleMuted, unmuteArticle, DuplicateMuteRuleError, InvalidMuteRuleScopeError, getMuteContext, reevaluateMutesIfCategoryRules } from './muteRules.js'
+export type { MuteRuleRow, MuteRuleWithCount, MuteRuleInput } from './muteRules.js'
 export { getLabels, getLabelById, createLabel, updateLabel, deleteLabel, reorderLabels, getArticlesByLabel, getAutoSummarizeCandidates, buildRulesWhere, updateArticleLabels, rebuildAllLabelMemberships } from './labels.js'

@@ -1159,10 +1159,12 @@ Hide articles whose title contains given words. Muted articles disappear from li
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/mute-rules` | `{ rules: [{ id, pattern, whole_word, feed_id, created_at, muted_count }] }` (`muted_count` = currently muted articles the rule matches) |
-| POST | `/api/mute-rules` | Body `{ pattern, whole_word?: true, feed_id?: number \| null }`. `pattern` is trimmed, 1..200 chars, at least 2 letters/digits. `feed_id` must exist. 201 with the rule, 400 on invalid input, 409 on a duplicate (normalised pattern, `whole_word`, `feed_id`) |
+| GET | `/api/mute-rules` | `{ rules: [{ id, pattern, whole_word, feed_id, category_id, label_id, created_at, muted_count }] }` (`muted_count` = currently muted articles the rule matches; for label rules, articles kept out of the label) |
+| POST | `/api/mute-rules` | Body `{ pattern, whole_word?: true, feed_id?, category_id?, label_id? }` (ids `number \| null`; at most one scope id may be set, none = all feeds). `pattern` is trimmed, 1..200 chars, at least 2 letters/digits. The referenced feed/category/label must exist. 201 with the rule, 400 on invalid input, 409 on a duplicate (normalised pattern, `whole_word`, scope) |
 | PATCH | `/api/mute-rules/:id` | Partial update of the same fields. 404 / 409 as above |
 | DELETE | `/api/mute-rules/:id` | 204. Articles no other rule matches are unmuted again |
 | POST | `/api/mute-rules/preview` | Same body as POST, nothing is saved. Returns `{ count, unread_count, samples }` for the visible, non-exempt articles that would be hidden (`samples`: up to 5 titles) |
 
-Creating, updating or deleting a rule re-evaluates all non-purged articles (title, feed and exemption flags only) and syncs Meilisearch: muted documents are deleted, unmuted ones re-added in batches.
+`GET /api/mute-rules/context?article_id=` returns the scope choices for one article: `{ category: { id, name, feed_ids } | null, labels: [{ id, name }] }`.
+
+Feed and category rules set `muted_at` (hidden everywhere). A label rule hides nothing: matching non-exempt articles are only removed from that label's `article_labels` membership. Creating, updating or deleting a rule re-evaluates all non-purged articles (title, feed and exemption flags only) and syncs Meilisearch: muted documents are deleted, unmuted ones re-added in batches.

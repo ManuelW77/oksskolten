@@ -167,7 +167,8 @@ CREATE INDEX idx_articles_feed_counts ON articles(feed_id, seen_at, published_at
 -- Mute rules (0016): the other idx_articles_active_* partial indexes were re-created with
 -- `WHERE purged_at IS NULL AND muted_at IS NULL`, idx_articles_purged_at became idx_articles_purged_muted(purged_at, muted_at)
 
--- Mute rules: hide articles whose title contains the pattern (matching happens in application code)
+-- Mute rules (0017 adds category_id and label_id, both ON DELETE CASCADE; at most one of feed_id/category_id/label_id is set):
+-- hide articles whose title contains the pattern (matching happens in application code)
 CREATE TABLE mute_rules (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   pattern     TEXT NOT NULL,                          -- Words/phrase as typed (trimmed), matched literally

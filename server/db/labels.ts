@@ -1,4 +1,5 @@
 import { getDb, runNamed } from './connection.js'
+import { applyLabelMuteExclusions } from './labelMuteExclusion.js'
 import { cursorCondition, type ListCursor } from '../lib/cursor.js'
 import type { ArticleListItem, Label, LabelRule, LabelWithCount } from '../../shared/types.js'
 
@@ -159,6 +160,8 @@ export function updateArticleLabels(articleId: number): void {
     const ins = db.prepare('INSERT OR IGNORE INTO article_labels (article_id, label_id) VALUES (?, ?)')
     for (const labelId of matched) ins.run(articleId, labelId)
   })()
+  // Label-scoped mute rules keep matching articles out of that label
+  applyLabelMuteExclusions({ articleId })
 }
 
 /** Rebuild the entire article_labels table from current label rules. */
@@ -177,6 +180,7 @@ export function rebuildAllLabelMemberships(): void {
       ).run(label.id, ...match.args)
     }
   })()
+  applyLabelMuteExclusions({})
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +312,12 @@ function rebuildLabelMembershipsFor(labelIds: number[]): void {
       ).run(id, ...match.args)
     }
   })()
+  applyLabelMuteExclusions({ labelIds })
+}
+
+/** Recompute the membership of the given labels (used when label-scoped mute rules change). */
+export function rebuildMembershipsForLabels(labelIds: number[]): void {
+  rebuildLabelMembershipsFor(labelIds)
 }
 
 /**

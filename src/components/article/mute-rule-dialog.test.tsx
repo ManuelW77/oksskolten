@@ -29,14 +29,14 @@ vi.mock('../../lib/articleLists', () => ({
   dispatchListsStale: vi.fn(),
 }))
 
-const article = { title: 'KI-Modell schlägt Kino: neue KI', feed_id: 3, feed_name: 'Tech Feed' }
+const article = { id: 1, title: 'KI-Modell schlägt Kino: neue KI', feed_id: 3, feed_name: 'Tech Feed' }
 const user = userEvent.setup({ pointerEventsCheck: 0 })
 
 beforeEach(() => {
   vi.clearAllMocks()
   mockApiPost.mockImplementation(async (url: string) => {
     if (url === '/api/mute-rules/preview') return { count: 2, unread_count: 1, samples: ['KI-Modell A', 'KI B'] }
-    return { id: 7, pattern: 'KI-Modell', whole_word: 1, feed_id: null, created_at: '', muted_count: 0 }
+    return { id: 7, pattern: 'KI-Modell', whole_word: 1, feed_id: null, category_id: null, label_id: null, created_at: '', muted_count: 0 }
   })
   mockApiDelete.mockResolvedValue(undefined)
 })
@@ -70,7 +70,7 @@ describe('MuteRuleDialog', () => {
     await user.type(screen.getByLabelText('Words to hide'), 'KI')
     await waitFor(() => expect(screen.getByText('2 articles, 1 unread')).toBeTruthy())
     expect(screen.getByText('KI-Modell A')).toBeTruthy()
-    expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules/preview', { pattern: 'KI', whole_word: true, feed_id: null })
+    expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules/preview', { pattern: 'KI', whole_word: true, feed_id: null, category_id: null, label_id: null })
   })
 
   it('warns when many articles are affected', async () => {
@@ -93,7 +93,7 @@ describe('MuteRuleDialog', () => {
     await user.click(screen.getByRole('button', { name: 'Hide' }))
     await waitFor(() => expect(mockToastSuccess).toHaveBeenCalled())
 
-    expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules', { pattern: 'KI-Modell', whole_word: true, feed_id: null })
+    expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules', { pattern: 'KI-Modell', whole_word: true, feed_id: null, category_id: null, label_id: null })
     expect(onOpenChange).toHaveBeenCalledWith(false)
     // The predicate hides matching, non-exempt articles only
     const match = mockRemove.mock.calls[0][2] as (a: Record<string, unknown>) => boolean

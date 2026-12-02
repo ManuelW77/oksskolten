@@ -11,8 +11,21 @@ export interface MuteRule {
   pattern: string
   /** 1/true: only match at word boundaries; 0/false: plain substring */
   whole_word: number | boolean
-  /** null/undefined: applies to all feeds */
+  /**
+   * Scope: at most one of feed_id / category_id / label_id is set.
+   * None set: applies to all feeds.
+   * feed/category scope hides the article everywhere (muted_at).
+   * label scope only keeps the article out of that one label.
+   */
   feed_id: number | null | undefined
+  category_id?: number | null
+  label_id?: number | null
+}
+
+/** What a rule is matched against besides the title. */
+export interface MuteTarget {
+  feedId: number
+  categoryId: number | null
 }
 
 export interface CompiledMuteRule {
@@ -21,6 +34,8 @@ export interface CompiledMuteRule {
   pattern: string
   wholeWord: boolean
   feedId: number | null
+  categoryId: number | null
+  labelId: number | null
 }
 
 /** NFC + lower-case + collapsed whitespace. Locale is fixed so results do not depend on the host. */
@@ -57,6 +72,8 @@ export function compileMuteRule(rule: MuteRule): CompiledMuteRule {
     pattern: normalizeText(rule.pattern),
     wholeWord: !!rule.whole_word,
     feedId: rule.feed_id ?? null,
+    categoryId: rule.category_id ?? null,
+    labelId: rule.label_id ?? null,
   }
 }
 
@@ -64,9 +81,20 @@ export function compileMuteRules(rules: MuteRule[]): CompiledMuteRule[] {
   return rules.map(compileMuteRule).filter(r => r.pattern.length > 0)
 }
 
-/** Key used to detect duplicate rules (normalised pattern, whole_word, feed). */
+/** Number of scope fields (feed/category/label) that are set on a rule; valid rules have at most one. */
+export function countScopes(rule: { feed_id?: number | null; category_id?: number | null; label_id?: number | null }): number {
+  return [rule.feed_id, rule.category_id, rule.label_id].filter(v => v != null).length
+}
+
+/** Key used to detect duplicate rules (normalised pattern, whole_word, scope). */
 export function muteRuleKey(rule: MuteRule): string {
-  return JSON.stringify([normalizeText(rule.pattern), !!rule.whole_word, rule.feed_id ?? null])
+  return JSON.stringify([
+    normalizeText(rule.pattern),
+    !!rule.whole_word,
+    rule.feed_id ?? null,
+    rule.category_id ?? null,
+    rule.label_id ?? null,
+  ])
 }
 
 /**
@@ -90,22 +118,43 @@ export function matchesNormalized(title: string, pattern: string, wholeWord: boo
   }
 }
 
-/** Return the first compiled rule that matches the title for the given feed, or undefined. */
+/**
+ * Return the first compiled rule that hides the article (muted_at), or undefined.
+ * Label-scoped rules never hide an article and are ignored here
+ * (see findLabelMuteRule).
+ */
 export function findMatchingRule(
   title: string,
-  feedId: number,
+  target: MuteTarget,
   rules: CompiledMuteRule[],
   normalizedTitle: string = normalizeText(title),
 ): CompiledMuteRule | undefined {
   for (const r of rules) {
-    if (r.feedId !== null && r.feedId !== feedId) continue
+    if (r.labelId !== null) continue
+    if (r.feedId !== null && r.feedId !== target.feedId) continue
+    if (r.categoryId !== null && r.categoryId !== target.categoryId) continue
     if (matchesNormalized(normalizedTitle, r.pattern, r.wholeWord)) return r
   }
   return undefined
 }
 
-export function titleMatchesRule(title: string, feedId: number, rule: MuteRule): boolean {
-  return findMatchingRule(title, feedId, [compileMuteRule(rule)]) !== undefined
+/** Return the first rule scoped to this label that matches the title (article stays out of the label). */
+export function findLabelMuteRule(
+  title: string,
+  labelId: number,
+  rules: CompiledMuteRule[],
+  normalizedTitle: string = normalizeText(title),
+): CompiledMuteRule | undefined {
+  for (const r of rules) {
+    if (r.labelId !== labelId) continue
+    if (matchesNormalized(normalizedTitle, r.pattern, r.wholeWord)) return r
+  }
+  return undefined
+}
+
+/** Does the rule hide this article (label-scoped rules never do)? */
+export function titleMatchesRule(title: string, target: MuteTarget, rule: MuteRule): boolean {
+  return findMatchingRule(title, target, [compileMuteRule(rule)]) !== undefined
 }
 
 /** Bookmarked or liked articles and clip-feed articles are never muted. */

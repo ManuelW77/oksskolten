@@ -5,7 +5,8 @@ import {
   getExistingArticleUrls, getRetryArticles, getArticlesNeedingRefresh, purgeExpiredArticles,
   markArticleBookmarked, markArticleLiked, createMuteRule, updateMuteRule, deleteMuteRule,
   listMuteRulesWithCounts, previewMuteRule, getFeeds, getDb, createLabel, getLabels,
-  DuplicateMuteRuleError,
+  DuplicateMuteRuleError, InvalidMuteRuleScopeError, createCategory, updateFeed, deleteCategory,
+  getArticlesByLabel, getMuteContext,
 } from '../db.js'
 
 beforeEach(() => setupTestDb())
@@ -173,5 +174,119 @@ describe('audit: queries that must still see muted articles', () => {
     getDb().prepare("UPDATE articles SET fetched_at = datetime('now', '-100 days') WHERE id = ?").run(id)
     expect(purgeExpiredArticles(30, 30).purged).toBe(1)
     expect(getDb().prepare('SELECT purged_at FROM articles WHERE id = ?').get(id)).not.toEqual({ purged_at: null })
+  })
+})
+
+describe('category scope', () => {
+  it('mutes only articles of feeds in that category, and follows feed moves', () => {
+    const cat = createCategory('Sport')
+    const inCat = createFeed({ name: 'A', url: `https://example.com/c${n++}`, category_id: cat.id }).id
+    const other = feed('B')
+    createMuteRule({ pattern: 'Fußball', whole_word: true, category_id: cat.id })
+    const a = art(inCat, 'Fußball live')
+    const b = art(other, 'Fußball live')
+    expect(mutedAt(a)).not.toBeNull()
+    expect(mutedAt(b)).toBeNull()
+    updateFeed(inCat, { category_id: null })
+    expect(mutedAt(a)).toBeNull()
+    updateFeed(other, { category_id: cat.id })
+    expect(mutedAt(b)).not.toBeNull()
+  })
+
+  it('unhides articles when the category is deleted', () => {
+    const cat = createCategory('Sport')
+    const f = createFeed({ name: 'A', url: `https://example.com/c${n++}`, category_id: cat.id }).id
+    createMuteRule({ pattern: 'Fußball', whole_word: true, category_id: cat.id })
+    const a = art(f, 'Fußball live')
+    expect(mutedAt(a)).not.toBeNull()
+    deleteCategory(cat.id)
+    expect(mutedAt(a)).toBeNull()
+  })
+})
+
+describe('scope validation', () => {
+  it('rejects more than one scope', () => {
+    const f = feed()
+    const cat = createCategory('X')
+    expect(() => createMuteRule({ pattern: 'abc', whole_word: true, feed_id: f, category_id: cat.id })).toThrow(InvalidMuteRuleScopeError)
+    const rule = createMuteRule({ pattern: 'abc', whole_word: true, feed_id: f })
+    expect(() => updateMuteRule(rule.id, { category_id: cat.id, feed_id: f })).toThrow(InvalidMuteRuleScopeError)
+  })
+
+  it('replaces the scope on update and treats scopes as distinct for duplicates', () => {
+    const f = feed()
+    const cat = createCategory('X')
+    const r1 = createMuteRule({ pattern: 'abc', whole_word: true, feed_id: f })
+    createMuteRule({ pattern: 'abc', whole_word: true, category_id: cat.id })
+    const upd = updateMuteRule(r1.id, { label_id: null, feed_id: null, category_id: null })!
+    expect(upd.feed_id).toBeNull()
+    expect(() => updateMuteRule(upd.id, { category_id: cat.id })).toThrow(DuplicateMuteRuleError)
+  })
+})
+
+describe('label scope', () => {
+  const mkLabel = () => createLabel({ name: 'L', auto_summarize: false, exclusive: false, rules: [{ match_text: 'Fußball', match_field: 'title', rule_type: 'or' }] })
+  const inLabel = (labelId: number, articleId: number) =>
+    !!getDb().prepare('SELECT 1 FROM article_labels WHERE label_id = ? AND article_id = ?').get(labelId, articleId)
+
+  it('keeps matching articles out of the label only, they stay visible elsewhere', () => {
+    const f = feed()
+    const label = mkLabel()
+    const a = art(f, 'Fußball: Bundesliga')
+    const b = art(f, 'Fußball: Handball Tipps')
+    expect(inLabel(label.id, a)).toBe(true)
+    createMuteRule({ pattern: 'Handball', whole_word: true, label_id: label.id })
+    expect(inLabel(label.id, a)).toBe(true)
+    expect(inLabel(label.id, b)).toBe(false)
+    expect(mutedAt(b)).toBeNull()
+    expect(listIds()).toContain(b)
+    expect(getLabels()[0].article_count).toBe(1)
+    expect(getArticlesByLabel(label.id, { limit: 10, offset: 0 }).items.map(i => i.id)).toEqual([a])
+  })
+
+  it('applies to new articles, ignores other labels, and is undone by deleting the rule', () => {
+    const f = feed()
+    const label = mkLabel()
+    const other = createLabel({ name: 'O', auto_summarize: false, exclusive: false, rules: [{ match_text: 'Fußball', match_field: 'title', rule_type: 'or' }] })
+    const rule = createMuteRule({ pattern: 'Handball', whole_word: true, label_id: label.id })
+    const c = art(f, 'Fußball und Handball')
+    expect(inLabel(label.id, c)).toBe(false)
+    expect(inLabel(other.id, c)).toBe(true)
+    deleteMuteRule(rule.id)
+    expect(inLabel(label.id, c)).toBe(true)
+  })
+
+  it('does not exclude bookmarked articles', () => {
+    const f = feed()
+    const label = mkLabel()
+    createMuteRule({ pattern: 'Handball', whole_word: true, label_id: label.id })
+    const a = art(f, 'Fußball Handball')
+    expect(inLabel(label.id, a)).toBe(false)
+    markArticleBookmarked(a, true)
+    expect(inLabel(label.id, a)).toBe(true)
+  })
+
+  it('updating the rule recomputes membership; counts and preview reflect it', () => {
+    const f = feed()
+    const label = mkLabel()
+    const a = art(f, 'Fußball Handball')
+    const b = art(f, 'Fußball Tennis')
+    expect(previewMuteRule({ pattern: 'Handball', whole_word: true, label_id: label.id })).toMatchObject({ count: 1, samples: ['Fußball Handball'] })
+    const rule = createMuteRule({ pattern: 'Handball', whole_word: true, label_id: label.id })
+    expect(listMuteRulesWithCounts()[0].muted_count).toBe(1)
+    updateMuteRule(rule.id, { pattern: 'Tennis' })
+    expect(inLabel(label.id, a)).toBe(true)
+    expect(inLabel(label.id, b)).toBe(false)
+  })
+
+  it('offers category and current labels as scope choices', () => {
+    const cat = createCategory('Sport')
+    const fid = createFeed({ name: 'A', url: `https://example.com/c${n++}`, category_id: cat.id }).id
+    const label = mkLabel()
+    const a = art(fid, 'Fußball')
+    const ctx = getMuteContext(a)!
+    expect(ctx.category).toEqual({ id: cat.id, name: 'Sport', feed_ids: [fid] })
+    expect(ctx.labels).toEqual([{ id: label.id, name: 'L' }])
+    expect(getMuteContext(99999)).toBeUndefined()
   })
 })

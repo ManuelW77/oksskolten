@@ -1,4 +1,5 @@
 import { getDb, runNamed } from './connection.js'
+import { reevaluateMutesIfCategoryRules } from './muteRules.js'
 import type { Feed, FeedWithCounts } from './types.js'
 import type { MeiliArticleDoc } from '../search/client.js'
 import { deleteArticlesFromSearch, syncArticlesByFeedToSearch } from '../search/sync.js'
@@ -138,6 +139,9 @@ export function updateFeed(
     return getDb().prepare('SELECT * FROM feeds WHERE id = ?').get(feed.id) as Feed
   })()
 
+  // Category-scoped mute rules follow the feed to its new category
+  if (data.category_id !== undefined) reevaluateMutesIfCategoryRules()
+
   // Meilisearch sync outside transaction (external service, best-effort)
   if (data.category_id !== undefined) {
     const docs = getDb().prepare(`
@@ -165,6 +169,8 @@ export function bulkMoveFeedsToCategory(feedIds: number[], categoryId: number | 
     getDb().prepare(`UPDATE feeds SET category_id = ? WHERE id IN (${placeholders})`).run(categoryId, ...feedIds)
     getDb().prepare(`UPDATE articles SET category_id = ? WHERE feed_id IN (${placeholders})`).run(categoryId, ...feedIds)
   })()
+
+  reevaluateMutesIfCategoryRules()
 
   // Sync Meilisearch index for all affected feeds in one batch
   const allDocs = getDb().prepare(`

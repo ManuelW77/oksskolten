@@ -35,8 +35,8 @@ beforeEach(() => {
   mockApiDelete.mockResolvedValue(undefined)
   swrData = {
     '/api/mute-rules': { rules: [
-      { id: 1, pattern: 'Fußball', whole_word: 1, feed_id: null, created_at: '', muted_count: 4 },
-      { id: 2, pattern: 'KI', whole_word: 0, feed_id: 5, created_at: '', muted_count: 0 },
+      { id: 1, pattern: 'Fußball', whole_word: 1, feed_id: null, category_id: null, label_id: null, created_at: '', muted_count: 4 },
+      { id: 2, pattern: 'KI', whole_word: 0, feed_id: 5, category_id: null, label_id: null, created_at: '', muted_count: 0 },
     ] },
     '/api/feeds': { feeds: [{ id: 5, name: 'Tech', type: 'rss' }, { id: 6, name: 'Clips', type: 'clip' }] },
   }
@@ -64,7 +64,7 @@ describe('MuteRulesSection', () => {
     expect(save.disabled).toBe(true)
     await user.type(screen.getByLabelText('Words to hide'), 'Wahl')
     await user.click(save)
-    await waitFor(() => expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules', { pattern: 'Wahl', whole_word: true, feed_id: null }))
+    await waitFor(() => expect(mockApiPost).toHaveBeenCalledWith('/api/mute-rules', { pattern: 'Wahl', whole_word: true, feed_id: null, category_id: null, label_id: null }))
     expect(mockGlobalMutate).toHaveBeenCalledWith('/api/mute-rules')
   })
 
@@ -75,7 +75,7 @@ describe('MuteRulesSection', () => {
     await user.clear(input)
     await user.type(input, 'Tennis')
     await user.click(screen.getByRole('button', { name: 'Hide' }))
-    await waitFor(() => expect(mockApiPatch).toHaveBeenCalledWith('/api/mute-rules/1', { pattern: 'Tennis', whole_word: true, feed_id: null }))
+    await waitFor(() => expect(mockApiPatch).toHaveBeenCalledWith('/api/mute-rules/1', { pattern: 'Tennis', whole_word: true, feed_id: null, category_id: null, label_id: null }))
   })
 
   it('deletes a rule after confirmation', async () => {

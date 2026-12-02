@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useSWRConfig } from 'swr'
+import useSWR, { useSWRConfig } from 'swr'
 import { toast } from 'sonner'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '../ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { useI18n } from '../../lib/i18n'
-import { apiPost, apiDelete, ApiError } from '../../lib/fetcher'
-import { removeCachedArticles, dispatchListsStale } from '../../lib/articleLists'
+import { fetcher, apiPost, apiDelete, ApiError } from '../../lib/fetcher'
+import { removeCachedArticles, dispatchListsStale, isLabelListUrl } from '../../lib/articleLists'
 import { revalidateCounts } from '../../lib/unreadCounts'
 import { useClipFeedId } from '../../hooks/use-clip-feed-id'
-import { countSignificantChars, isMuteExempt, titleMatchesRule, titleWords } from '../../../shared/muteRules'
-import type { MuteRulePreview, MuteRuleWithCount } from '../../../shared/types'
+import { compileMuteRule, countSignificantChars, findLabelMuteRule, isMuteExempt, titleMatchesRule, titleWords } from '../../../shared/muteRules'
+import type { MuteContext, MuteRulePreview, MuteRuleWithCount } from '../../../shared/types'
 
 /** Above this many affected articles the dialog shows a warning. */
 const MANY_ARTICLES = 50
@@ -18,7 +18,7 @@ const PREVIEW_DEBOUNCE_MS = 300
 interface MuteRuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  article: { title: string; feed_id: number; feed_name: string }
+  article: { id: number; title: string; feed_id: number; feed_name: string }
 }
 
 /**
@@ -36,6 +36,10 @@ function phraseFromTitle(title: string, words: string[]): string {
   return title.slice(start, end)
 }
 
+function labelTitleMatches(title: string, labelId: number, rule: MuteRuleWithCount): boolean {
+  return findLabelMuteRule(title, labelId, [compileMuteRule(rule)]) !== undefined
+}
+
 export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogProps) {
   const { t } = useI18n()
   const { mutate, cache } = useSWRConfig()
@@ -46,7 +50,8 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
   /** Inclusive [start, end] range of selected chips in title order */
   const [range, setRange] = useState<[number, number] | null>(null)
   const [wholeWord, setWholeWord] = useState(true)
-  const [scope, setScope] = useState<'all' | 'feed'>('all')
+  /** 'all' | 'feed' | 'category' | 'label:<id>' */
+  const [scope, setScope] = useState('all')
   const [preview, setPreview] = useState<MuteRulePreview | null>(null)
   const [saving, setSaving] = useState(false)
 
@@ -62,7 +67,15 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
 
   const pattern = text.trim()
   const valid = pattern.length > 0 && pattern.length <= 200 && countSignificantChars(pattern) >= 2
-  const feedId = scope === 'feed' ? article.feed_id : null
+  const { data: context } = useSWR<MuteContext>(open ? `/api/mute-rules/context?article_id=${article.id}` : null, fetcher)
+  const category = context?.category ?? null
+  const labels = useMemo(() => context?.labels ?? [], [context])
+  const scopeBody = useMemo(() => {
+    if (scope === 'feed') return { feed_id: article.feed_id, category_id: null, label_id: null }
+    if (scope === 'category' && category) return { feed_id: null, category_id: category.id, label_id: null }
+    if (scope.startsWith('label:')) return { feed_id: null, category_id: null, label_id: Number(scope.slice(6)) }
+    return { feed_id: null, category_id: null, label_id: null }
+  }, [scope, article.feed_id, category])
 
   // Debounced live preview; stale responses are ignored
   useEffect(() => {
@@ -73,7 +86,7 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
     let cancelled = false
     setPreview(null)
     const timer = setTimeout(() => {
-      apiPost('/api/mute-rules/preview', { pattern, whole_word: wholeWord, feed_id: feedId })
+      apiPost('/api/mute-rules/preview', { pattern, whole_word: wholeWord, ...scopeBody })
         .then((res) => { if (!cancelled) setPreview(res as MuteRulePreview) })
         .catch(() => { if (!cancelled) setPreview(null) })
     }, PREVIEW_DEBOUNCE_MS)
@@ -81,7 +94,7 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
       cancelled = true
       clearTimeout(timer)
     }
-  }, [open, valid, pattern, wholeWord, feedId])
+  }, [open, valid, pattern, wholeWord, scopeBody])
 
   const selectWord = (i: number) => {
     let next: [number, number] | null
@@ -98,11 +111,24 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
     if (!valid || saving) return
     setSaving(true)
     try {
-      const rule = await apiPost('/api/mute-rules', { pattern, whole_word: wholeWord, feed_id: feedId }) as MuteRuleWithCount
+      const rule = await apiPost('/api/mute-rules', { pattern, whole_word: wholeWord, ...scopeBody }) as MuteRuleWithCount
       onOpenChange(false)
-      // Drop the now hidden articles from cached lists without refetching them
-      removeCachedArticles(cache, mutate, a =>
-        !isMuteExempt(a, a.feed_id === clipFeedId) && titleMatchesRule(a.title, a.feed_id, rule))
+      // Drop the now hidden articles from cached lists without refetching them.
+      // Label rules only remove articles from that label's own lists.
+      const categoryFeedIds = new Set(category?.feed_ids ?? [])
+      const target = (feedId: number) => ({
+        feedId,
+        categoryId: category && categoryFeedIds.has(feedId) ? category.id : null,
+      })
+      if (rule.label_id !== null && rule.label_id !== undefined) {
+        const labelId = rule.label_id
+        removeCachedArticles(cache, mutate, a =>
+          !isMuteExempt(a, a.feed_id === clipFeedId) && labelTitleMatches(a.title, labelId, rule),
+        undefined, isLabelListUrl(labelId))
+      } else {
+        removeCachedArticles(cache, mutate, a =>
+          !isMuteExempt(a, a.feed_id === clipFeedId) && titleMatchesRule(a.title, target(a.feed_id), rule))
+      }
       revalidateCounts(mutate)
       void mutate('/api/mute-rules')
       toast.success(t('mute.saved', { pattern }), {
@@ -130,20 +156,20 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
+      <DialogContent className="max-w-lg grid-cols-[minmax(0,1fr)] max-h-[90vh] overflow-y-auto overflow-x-hidden">
         <DialogHeader>
           <DialogTitle className="text-base">{t('mute.title')}</DialogTitle>
           <DialogDescription>{t('mute.pickWords')}</DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-wrap gap-1.5" data-testid="mute-chips">
+        <div className="flex flex-wrap gap-1.5 min-w-0" data-testid="mute-chips">
           {words.map((w, i) => (
             <button
               key={`${w}-${i}`}
               type="button"
               aria-pressed={selected(i)}
               onClick={() => selectWord(i)}
-              className={`px-2 py-1 text-sm rounded-lg border transition-colors ${
+              className={`px-2 py-1 text-sm rounded-lg border transition-colors max-w-full truncate ${
                 selected(i) ? 'border-accent bg-accent/10 text-accent' : 'border-border text-text hover:bg-hover'
               }`}
             >
@@ -174,20 +200,26 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
           <span className="text-sm text-text">{t('mute.wholeWords')}</span>
         </label>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <span className="text-sm text-muted shrink-0">{t('mute.scope')}</span>
-          <Select value={scope} onValueChange={(v) => setScope(v as 'all' | 'feed')}>
-            <SelectTrigger className="h-8 text-sm" aria-label={t('mute.scope')}>
+          <Select value={scope} onValueChange={setScope}>
+            <SelectTrigger className="h-8 text-sm min-w-0 flex-1" aria-label={t('mute.scope')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">{t('mute.scopeAll')}</SelectItem>
               <SelectItem value="feed">{t('mute.scopeFeed', { name: article.feed_name })}</SelectItem>
+              {category && <SelectItem value="category">{t('mute.scopeCategory', { name: category.name })}</SelectItem>}
+              {labels.map(l => (
+                <SelectItem key={l.id} value={`label:${l.id}`}>{t('mute.scopeLabel', { name: l.name })}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>
 
-        <div className="min-h-[3rem] text-sm" aria-live="polite" data-testid="mute-preview">
+        {scope.startsWith('label:') && <p className="text-xs text-muted break-words">{t('mute.labelScopeHint')}</p>}
+
+        <div className="min-h-[3rem] min-w-0 text-sm" aria-live="polite" data-testid="mute-preview">
           {valid && preview === null && <p className="text-muted">{t('mute.previewLoading')}</p>}
           {preview && (
             preview.count === 0
@@ -204,7 +236,7 @@ export function MuteRuleDialog({ open, onOpenChange, article }: MuteRuleDialogPr
           )}
         </div>
 
-        <DialogFooter className="gap-2 sm:gap-0">
+        <DialogFooter className="gap-2 sm:gap-0 min-w-0">
           <button
             type="button"
             onClick={() => onOpenChange(false)}

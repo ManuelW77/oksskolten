@@ -119,11 +119,20 @@ export interface MuteRuleWithCount {
   pattern: string
   /** 1 = whole words only, 0 = substring */
   whole_word: number
-  /** null = all feeds */
+  /** Scope: at most one of feed_id / category_id / label_id is set; none = all feeds */
   feed_id: number | null
+  category_id: number | null
+  /** Label scope only keeps matching articles out of that label (they are not hidden) */
+  label_id: number | null
   created_at: string
-  /** Currently muted articles this rule matches */
+  /** Muted articles this rule matches; for label scope, articles kept out of the label */
   muted_count: number
+}
+
+/** Scope choices for muting from one article. */
+export interface MuteContext {
+  category: { id: number; name: string; feed_ids: number[] } | null
+  labels: { id: number; name: string }[]
 }
 
 export interface MuteRulePreview {

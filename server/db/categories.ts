@@ -1,5 +1,6 @@
 import { getDb, runNamed } from './connection.js'
 import type { Category } from './types.js'
+import { reevaluateMutes } from './muteRules.js'
 import { syncArticleFiltersToSearch } from '../search/sync.js'
 
 export function getCategories(): Category[] {
@@ -47,6 +48,8 @@ export function updateCategory(
 
 export function deleteCategory(id: number): boolean {
   const result = getDb().prepare('DELETE FROM categories WHERE id = ?').run(id)
+  // Category-scoped mute rules cascade away with the category: unhide their articles
+  if (result.changes > 0) reevaluateMutes()
   return result.changes > 0
 }
 

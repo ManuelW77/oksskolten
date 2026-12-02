@@ -58,6 +58,7 @@ function rewriteCachedLists(
   rewrite: (pages: PageLike[]) => PageLike[],
   retry: (attemptsLeft: number) => void,
   attemptsLeft: number,
+  urlFilter?: (listUrl: string) => boolean,
 ): void {
   let busy = false
   for (const key of [...cache.keys()]) {
@@ -65,6 +66,7 @@ function rewriteCachedLists(
     const isAggregate = key.startsWith(INFINITE_PREFIX)
     const url = isAggregate ? key.slice(INFINITE_PREFIX.length) : key
     if (!LIST_URL_RE.test(url)) continue
+    if (urlFilter && !urlFilter(url)) continue
     const state = cache.get(key)
     const data = state?.data as PageLike | PageLike[] | undefined
     if (!data) continue
@@ -114,13 +116,21 @@ export function removeCachedArticles(
   mutate: ScopedMutator,
   match: (a: ArticleListItem) => boolean,
   attemptsLeft = BUSY_RETRY_ATTEMPTS,
+  urlFilter?: (listUrl: string) => boolean,
 ): void {
   rewriteCachedLists(
     cache,
     mutate,
     match,
     pages => pages.map(p => ({ ...p, articles: p.articles.filter(a => !match(a)) })),
-    left => removeCachedArticles(cache, mutate, match, left),
+    left => removeCachedArticles(cache, mutate, match, left, urlFilter),
     attemptsLeft,
+    urlFilter,
   )
+}
+
+/** Restricts a rewrite to the cached pages of one label's article list. */
+export function isLabelListUrl(labelId: number): (listUrl: string) => boolean {
+  const prefix = `/api/labels/${labelId}/articles?`
+  return url => url.startsWith(prefix)
 }

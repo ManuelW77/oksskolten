@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   normalizeText, matchesNormalized, compileMuteRules, findMatchingRule, countSignificantChars,
-  muteRuleKey, isMuteExempt, titleWords, titleMatchesRule,
+  muteRuleKey, isMuteExempt, titleWords, titleMatchesRule, findLabelMuteRule, countScopes,
 } from '../../shared/muteRules'
 
 const m = (title: string, pattern: string, whole = true) =>
@@ -55,9 +55,29 @@ describe('matching', () => {
 describe('rules', () => {
   it('respects feed scope', () => {
     const rules = compileMuteRules([{ pattern: 'Fußball', whole_word: 1, feed_id: 5 }])
-    expect(findMatchingRule('Fußball heute', 5, rules)).toBeTruthy()
-    expect(findMatchingRule('Fußball heute', 6, rules)).toBeUndefined()
-    expect(titleMatchesRule('Fußball heute', 1, { pattern: 'fußball', whole_word: true, feed_id: null })).toBe(true)
+    expect(findMatchingRule('Fußball heute', { feedId: 5, categoryId: null }, rules)).toBeTruthy()
+    expect(findMatchingRule('Fußball heute', { feedId: 6, categoryId: null }, rules)).toBeUndefined()
+    expect(titleMatchesRule('Fußball heute', { feedId: 1, categoryId: null }, { pattern: 'fußball', whole_word: true, feed_id: null })).toBe(true)
+  })
+  it('respects category scope', () => {
+    const rules = compileMuteRules([{ pattern: 'Fußball', whole_word: 1, feed_id: null, category_id: 4 }])
+    expect(findMatchingRule('Fußball heute', { feedId: 1, categoryId: 4 }, rules)).toBeTruthy()
+    expect(findMatchingRule('Fußball heute', { feedId: 1, categoryId: 5 }, rules)).toBeUndefined()
+    expect(findMatchingRule('Fußball heute', { feedId: 1, categoryId: null }, rules)).toBeUndefined()
+  })
+  it('ignores label-scoped rules for hiding and uses them for label exclusion', () => {
+    const rules = compileMuteRules([{ pattern: 'Fußball', whole_word: 1, feed_id: null, label_id: 9 }])
+    expect(findMatchingRule('Fußball heute', { feedId: 1, categoryId: null }, rules)).toBeUndefined()
+    expect(titleMatchesRule('Fußball heute', { feedId: 1, categoryId: null }, { pattern: 'Fußball', whole_word: 1, feed_id: null, label_id: 9 })).toBe(false)
+    expect(findLabelMuteRule('Fußball heute', 9, rules)).toBeTruthy()
+    expect(findLabelMuteRule('Fußball heute', 8, rules)).toBeUndefined()
+    expect(findLabelMuteRule('Politik', 9, rules)).toBeUndefined()
+  })
+  it('includes category and label in the duplicate key', () => {
+    const base = { pattern: 'ki', whole_word: 1, feed_id: null }
+    expect(muteRuleKey({ ...base, category_id: 1 })).not.toBe(muteRuleKey(base))
+    expect(muteRuleKey({ ...base, label_id: 1 })).not.toBe(muteRuleKey({ ...base, category_id: 1 }))
+    expect(countScopes({ feed_id: 1, label_id: 2 })).toBe(2)
   })
   it('counts significant characters', () => {
     expect(countSignificantChars('a-')).toBe(1)

@@ -8,20 +8,43 @@ import { revalidateCounts } from '../../../lib/unreadCounts'
 import { dispatchListsStale } from '../../../lib/articleLists'
 import { countSignificantChars } from '../../../../shared/muteRules'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import type { FeedWithCounts, MuteRuleWithCount } from '../../../../shared/types'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from '@/components/ui/select'
+import type { Category, FeedWithCounts, LabelWithCount, MuteRuleWithCount } from '../../../../shared/types'
 
 interface RuleForm {
   pattern: string
   whole_word: boolean
-  /** 'all' or a feed id as string */
+  /** 'all' | 'feed:<id>' | 'category:<id>' | 'label:<id>' */
   scope: string
+}
+
+interface ScopeOptions {
+  feeds: FeedWithCounts[]
+  categories: Category[]
+  labels: LabelWithCount[]
+}
+
+function ruleScope(rule: MuteRuleWithCount): string {
+  if (rule.feed_id !== null) return `feed:${rule.feed_id}`
+  if (rule.category_id !== null) return `category:${rule.category_id}`
+  if (rule.label_id !== null) return `label:${rule.label_id}`
+  return 'all'
+}
+
+/** Scope string to the API's mutually exclusive scope fields. */
+function scopeToBody(scope: string): { feed_id: number | null; category_id: number | null; label_id: number | null } {
+  const [kind, id] = scope.split(':')
+  return {
+    feed_id: kind === 'feed' ? Number(id) : null,
+    category_id: kind === 'category' ? Number(id) : null,
+    label_id: kind === 'label' ? Number(id) : null,
+  }
 }
 
 const EMPTY_FORM: RuleForm = { pattern: '', whole_word: true, scope: 'all' }
 
 function ruleToForm(rule: MuteRuleWithCount): RuleForm {
-  return { pattern: rule.pattern, whole_word: rule.whole_word === 1, scope: rule.feed_id === null ? 'all' : String(rule.feed_id) }
+  return { pattern: rule.pattern, whole_word: rule.whole_word === 1, scope: ruleScope(rule) }
 }
 
 function isFormValid(form: RuleForm): boolean {
@@ -34,9 +57,20 @@ export function MuteRulesSection() {
   const { mutate: globalMutate } = useSWRConfig()
   const { data } = useSWR<{ rules: MuteRuleWithCount[] }>('/api/mute-rules', fetcher)
   const { data: feedData } = useSWR<{ feeds: FeedWithCounts[] }>('/api/feeds', fetcher)
+  const { data: categoryData } = useSWR<{ categories: Category[] }>('/api/categories', fetcher)
+  const { data: labelData } = useSWR<{ labels: LabelWithCount[] }>('/api/labels', fetcher)
   const rules = useMemo(() => data?.rules ?? [], [data])
   const feeds = useMemo(() => (feedData?.feeds ?? []).filter(f => f.type !== 'clip'), [feedData])
-  const feedName = useCallback((id: number | null) => (id === null ? t('mute.scopeAll') : feeds.find(f => f.id === id)?.name ?? `#${id}`), [feeds, t])
+  const options = useMemo<ScopeOptions>(
+    () => ({ feeds, categories: categoryData?.categories ?? [], labels: labelData?.labels ?? [] }),
+    [feeds, categoryData, labelData],
+  )
+  const scopeText = useCallback((rule: MuteRuleWithCount) => {
+    if (rule.feed_id !== null) return `${t('mute.scopeKindFeed')}: ${feeds.find(f => f.id === rule.feed_id)?.name ?? `#${rule.feed_id}`}`
+    if (rule.category_id !== null) return `${t('mute.scopeKindCategory')}: ${options.categories.find(c => c.id === rule.category_id)?.name ?? `#${rule.category_id}`}`
+    if (rule.label_id !== null) return `${t('mute.scopeKindLabel')}: ${options.labels.find(l => l.id === rule.label_id)?.name ?? `#${rule.label_id}`}`
+    return t('mute.scopeAll')
+  }, [feeds, options, t])
 
   const [form, setForm] = useState<RuleForm>(EMPTY_FORM)
   const [editingId, setEditingId] = useState<number | null>(null)
@@ -53,7 +87,7 @@ export function MuteRulesSection() {
   const toBody = (f: RuleForm) => ({
     pattern: f.pattern.trim(),
     whole_word: f.whole_word,
-    feed_id: f.scope === 'all' ? null : Number(f.scope),
+    ...scopeToBody(f.scope),
   })
 
   const handleError = (err: unknown) => {
@@ -114,7 +148,7 @@ export function MuteRulesSection() {
             <MuteRuleFormRow
               key={rule.id}
               form={form}
-              feeds={feeds}
+              options={options}
               onChange={setForm}
               onSave={handleSaveEdit}
               onCancel={() => { setEditingId(null); setForm(EMPTY_FORM) }}
@@ -124,13 +158,13 @@ export function MuteRulesSection() {
               <div className="min-w-0 flex-1">
                 <span className="text-sm font-medium text-text break-words">{rule.pattern}</span>
                 <span className="block text-xs text-muted">
-                  {feedName(rule.feed_id)}
+                  {scopeText(rule)}
                   {' · '}
                   {rule.whole_word === 1 ? t('settings.mutedWholeWord') : t('settings.mutedSubstring')}
                 </span>
               </div>
               <div className="flex items-center gap-3 shrink-0 pt-0.5">
-                <span className="text-xs text-muted tabular-nums">{t('settings.mutedCount', { count: String(rule.muted_count) })}</span>
+                <span className="text-xs text-muted tabular-nums">{t(rule.label_id !== null ? 'settings.mutedCountLabel' : 'settings.mutedCount', { count: String(rule.muted_count) })}</span>
                 <button
                   type="button"
                   onClick={() => { setEditingId(rule.id); setForm(ruleToForm(rule)); setShowAdd(false) }}
@@ -155,7 +189,7 @@ export function MuteRulesSection() {
         {showAdd && (
           <MuteRuleFormRow
             form={form}
-            feeds={feeds}
+            options={options}
             onChange={setForm}
             onSave={handleCreate}
             onCancel={() => { setShowAdd(false); setForm(EMPTY_FORM) }}
@@ -190,13 +224,13 @@ export function MuteRulesSection() {
 
 interface MuteRuleFormRowProps {
   form: RuleForm
-  feeds: FeedWithCounts[]
+  options: ScopeOptions
   onChange: (f: RuleForm) => void
   onSave: () => void
   onCancel: () => void
 }
 
-function MuteRuleFormRow({ form, feeds, onChange, onSave, onCancel }: MuteRuleFormRowProps) {
+function MuteRuleFormRow({ form, options, onChange, onSave, onCancel }: MuteRuleFormRowProps) {
   const { t } = useI18n()
   const canSave = isFormValid(form)
 
@@ -222,14 +256,35 @@ function MuteRuleFormRow({ form, feeds, onChange, onSave, onCancel }: MuteRuleFo
         <span className="text-xs text-text">{t('mute.wholeWords')}</span>
       </label>
       <Select value={form.scope} onValueChange={(v) => onChange({ ...form, scope: v })}>
-        <SelectTrigger className="h-7 text-xs" aria-label={t('mute.scope')}>
+        <SelectTrigger className="h-7 text-xs min-w-0" aria-label={t('mute.scope')}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="all">{t('mute.scopeAll')}</SelectItem>
-          {feeds.map(f => (
-            <SelectItem key={f.id} value={String(f.id)}>{t('mute.scopeFeed', { name: f.name })}</SelectItem>
-          ))}
+          {options.feeds.length > 0 && (
+            <SelectGroup>
+              <SelectLabel className="text-xs text-muted">{t('mute.scopeGroupFeeds')}</SelectLabel>
+              {options.feeds.map(f => (
+                <SelectItem key={`f${f.id}`} value={`feed:${f.id}`}>{f.name}</SelectItem>
+              ))}
+            </SelectGroup>
+          )}
+          {options.categories.length > 0 && (
+            <SelectGroup>
+              <SelectLabel className="text-xs text-muted">{t('mute.scopeGroupCategories')}</SelectLabel>
+              {options.categories.map(c => (
+                <SelectItem key={`c${c.id}`} value={`category:${c.id}`}>{c.name}</SelectItem>
+              ))}
+            </SelectGroup>
+          )}
+          {options.labels.length > 0 && (
+            <SelectGroup>
+              <SelectLabel className="text-xs text-muted">{t('mute.scopeGroupLabels')}</SelectLabel>
+              {options.labels.map(l => (
+                <SelectItem key={`l${l.id}`} value={`label:${l.id}`}>{l.name}</SelectItem>
+              ))}
+            </SelectGroup>
+          )}
         </SelectContent>
       </Select>
       <div className="flex items-center gap-2 self-end">

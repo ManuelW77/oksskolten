@@ -128,6 +128,9 @@ export async function demoFetcher(url: string): Promise<unknown> {
   if (path === '/api/mute-rules') {
     return { rules: [] }
   }
+  if (path === '/api/mute-rules/context') {
+    return { category: null, labels: [] }
+  }
 
   if (path === '/api/me') {
     return { email: 'demo@example.com' }
@@ -222,8 +225,12 @@ export async function demoApiPost(url: string, body?: unknown): Promise<unknown>
     return { count: 0, unread_count: 0, samples: [] }
   }
   if (path === '/api/mute-rules') {
-    const { pattern, whole_word, feed_id } = asBody<{ pattern: string; whole_word?: boolean; feed_id?: number | null }>(body)
-    return { id: Date.now(), pattern, whole_word: whole_word === false ? 0 : 1, feed_id: feed_id ?? null, created_at: new Date().toISOString() }
+    const { pattern, whole_word, feed_id, category_id, label_id } = asBody<{
+      pattern: string; whole_word?: boolean; feed_id?: number | null; category_id?: number | null; label_id?: number | null
+    }>(body)
+    return {
+      id: Date.now(), pattern, whole_word: whole_word === false ? 0 : 1,
+      feed_id: feed_id ?? null, category_id: category_id ?? null, label_id: label_id ?? null, created_at: new Date().toISOString() }
   }
 
   // /api/articles/from-url (web clip)
