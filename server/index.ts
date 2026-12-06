@@ -1,6 +1,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import type { IncomingMessage } from 'node:http'
 import Fastify from 'fastify'
 import fastifyStatic from '@fastify/static'
 import jwt from '@fastify/jwt'
@@ -66,9 +67,32 @@ const jwtSecret = process.env.JWT_SECRET || getOrCreateJwtSecret()
 // --- Fastify ---
 const isDev = process.env.NODE_ENV === 'development'
 
+// Optional dedicated hostnames (comma-separated) that serve the mobile PWA at their root,
+// e.g. MOBILE_HOST=m.example.com. The mobile build lives under /mobile on every host.
+const mobileHosts = new Set(
+  (process.env.MOBILE_HOST || '')
+    .split(',')
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean),
+)
+
+function isMobileHostRequest(req: IncomingMessage): boolean {
+  if (mobileHosts.size === 0) return false
+  // x-forwarded-host is only honoured when proxies are trusted (same rule as trustProxy below)
+  const forwarded = !isDev ? req.headers['x-forwarded-host'] : undefined
+  const raw = (Array.isArray(forwarded) ? forwarded[0] : forwarded) || req.headers.host || ''
+  const host = raw.split(',')[0].trim().toLowerCase().replace(/:\d+$/, '')
+  return mobileHosts.has(host)
+}
+
 const app = Fastify({
   disableRequestLogging: true,
   trustProxy: !isDev,
+  rewriteUrl: (req) => {
+    const url = req.url || '/'
+    if (url.startsWith('/api') || url === '/mobile' || url.startsWith('/mobile/') || url.startsWith('/mobile?')) return url
+    return isMobileHostRequest(req) ? `/mobile${url}` : url
+  },
   logger: {
     level: process.env.LOG_LEVEL || 'info',
     ...(isDev
@@ -151,12 +175,25 @@ if (fs.existsSync(distDir)) {
   await app.register(fastifyStatic, {
     root: distDir,
     wildcard: false,
+    // Cache-Control is set in setHeaders (fastify-static would overwrite it otherwise)
+    cacheControl: false,
+    setHeaders: (res, filePath) => {
+      const rel = path.relative(distDir, filePath).split(path.sep).join('/')
+      if (rel === 'mobile/sw.js') {
+        // Lets the mobile SW (served from /mobile/) control a subdomain root scope
+        res.setHeader('Service-Worker-Allowed', '/')
+      }
+      // Same as fastify-static's default, except the mobile SW and shell are always revalidated
+      res.setHeader('Cache-Control', rel === 'mobile/sw.js' || rel === 'mobile/index.html' ? 'no-cache' : 'public, max-age=0')
+    },
   })
 
   // SPA fallback: serve index.html for non-API routes
   app.setNotFoundHandler((req, reply) => {
     if (req.url.startsWith('/api')) {
       reply.status(404).send({ error: 'Not found' })
+    } else if (req.url === '/mobile' || req.url.startsWith('/mobile/') || req.url.startsWith('/mobile?')) {
+      reply.sendFile('mobile/index.html')
     } else {
       reply.sendFile('index.html')
     }

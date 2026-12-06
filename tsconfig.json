@@ -18,5 +18,5 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src", "server", "shared"]
+  "include": ["src", "server", "shared", "mobile"]
 }

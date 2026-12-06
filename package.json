@@ -8,13 +8,14 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:mobile": "vite --config mobile/vite.config.ts",
     "dev:demo": "vite --mode demo",
     "dev:server": "NODE_ENV=development tsx watch --env-file-if-exists=.env server/index.ts",
     "dev:server:noauth": "NODE_ENV=development AUTH_DISABLED=1 tsx watch --env-file-if-exists=.env server/index.ts",
     "generate-pwa-assets": "pwa-assets-generator",
-    "build": "vite build",
+    "build": "vite build && vite build --config mobile/vite.config.ts",
     "start": "tsx --env-file-if-exists=.env server/index.ts",
-    "lint": "eslint src/ server/ shared/",
+    "lint": "eslint src/ server/ shared/ mobile/",
     "typecheck": "tsc --noEmit",
     "test": "mise exec node@22 -- vitest run",
     "test:watch": "mise exec node@22 -- vitest"

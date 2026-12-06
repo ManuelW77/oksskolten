@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate, Outlet, useParams, useLocation, useNavigate, useOutletContext } from 'react-router-dom'
-import { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback, lazy, Suspense } from 'react'
+import { useState, useMemo, useRef, useEffect, useLayoutEffect, useCallback, lazy, Suspense, createContext, useContext, type ComponentType, type ReactNode } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import useSWR, { SWRConfig } from 'swr'
 import { useSettings, type Settings } from './hooks/use-settings'
@@ -31,7 +31,23 @@ export interface AppLayoutContext {
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>
 }
 
+/**
+ * Props handed to an optional outer shell (e.g. the mobile tab bar) that wraps
+ * the routed page content inside AppLayout.
+ */
+export interface AppShellProps {
+  children: ReactNode
+  /** Opens the feed/category drawer */
+  openFeeds: () => void
+}
+
+const DefaultShell: ComponentType<AppShellProps> = ({ children }) => <>{children}</>
+
+/** Lets an alternative entry point (mobile/) wrap the page content in its own chrome. */
+export const AppShellContext = createContext<ComponentType<AppShellProps>>(DefaultShell)
+
 function AppLayout() {
+  const Shell = useContext(AppShellContext)
   const settings = useSettings()
   const [sidebarOpen, setSidebarOpen] = useState(() => window.matchMedia(`(min-width: ${MD_BREAKPOINT}px)`).matches)
 
@@ -100,7 +116,9 @@ function AppLayout() {
         <div className="min-h-screen bg-bg text-text">
           <FetchProgressProvider>
             <KeyboardNavigationProvider>
-              <Outlet context={{ settings, sidebarOpen, setSidebarOpen }} />
+              <Shell openFeeds={() => setSidebarOpen(true)}>
+                <Outlet context={{ settings, sidebarOpen, setSidebarOpen }} />
+              </Shell>
             </KeyboardNavigationProvider>
           </FetchProgressProvider>
           <Toaster
@@ -254,7 +272,7 @@ function ArticleDetailPage() {
 }
 
 // Determine the "page type" for animation decisions
-function getPageType(pathname: string): 'detail' | 'list' {
+export function getPageType(pathname: string): 'detail' | 'list' {
   if (pathname === '/' || pathname === '/inbox' || pathname === '/bookmarks' || pathname === '/likes' || pathname === '/history' || pathname === '/clips' || pathname.startsWith('/feeds/') || pathname.startsWith('/categories/') || pathname.startsWith('/labels/') || pathname.startsWith('/settings') || pathname.startsWith('/chat')) {
     return 'list'
   }
@@ -368,7 +386,7 @@ function AnimatedRoutes() {
   )
 }
 
-export default function App() {
+export default function App({ basename = '' }: { basename?: string } = {}) {
   return (
     <SWRConfig value={{
       fetcher,
@@ -378,7 +396,7 @@ export default function App() {
       revalidateOnReconnect: false,
       errorRetryCount: 2,
     }}>
-      <BrowserRouter>
+      <BrowserRouter basename={basename}>
         <ErrorBoundary>
           <AuthShell>
             <AnimatedRoutes />

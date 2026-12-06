@@ -2,7 +2,7 @@ import type { Config } from 'tailwindcss'
 import tailwindcssAnimate from 'tailwindcss-animate'
 
 export default {
-  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  content: ['./index.html', './mobile/index.html', './src/**/*.{ts,tsx}', './mobile/**/*.{ts,tsx}'],
   darkMode: 'class',
   theme: {
     extend: {

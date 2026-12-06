@@ -980,7 +980,7 @@ const dict = {
   'toast.reload': { ja: '更新', en: 'Reload', de: 'Neu laden' },
 } as const
 
-type MessageKey = keyof typeof dict
+export type MessageKey = keyof typeof dict
 
 const errorCodeMap: Record<string, MessageKey> = {
   ANTHROPIC_KEY_NOT_SET: 'error.anthropicKeyNotSet',

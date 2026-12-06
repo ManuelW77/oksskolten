@@ -16,7 +16,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   }
 
   private handleGoHome = () => {
-    window.location.href = '/'
+    window.location.href = import.meta.env.BASE_URL
   }
 
   render() {

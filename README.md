@@ -210,6 +210,17 @@ docker compose -f compose.yaml -f compose.prod.yaml up --build -d
 
 The production compose file includes a `cloudflared` sidecar that exposes the app via Cloudflare Tunnel — no port forwarding or static IP required.
 
+### Mobile PWA
+
+A second, phone-optimised PWA (bottom tab bar, safe-area aware, full-height article view) ships in the same server. It reuses the main app's pages and code; only the shell differs.
+
+- **Path:** `https://<your-domain>/mobile/`
+- **Own subdomain (optional):** set `MOBILE_HOST=m.example.com` (comma-separated for several hosts). Requests to that hostname are served the mobile app at `/`. `/api` is shared.
+- **Cloudflare Tunnel:** add a second public hostname (e.g. `m.example.com`) to the tunnel, pointing to the same service URL as the main hostname (e.g. `http://app:3000`), and put it in `MOBILE_HOST`.
+- **Install:** open the URL in Safari (iOS: Share > Add to Home Screen) or Chrome (Android: menu > Install app).
+- **Dev:** `npm run dev:mobile` (port 5174, proxies `/api` like `npm run dev`). `npm run build` builds both apps; the mobile build ends up in `dist/mobile`.
+- Passkeys are bound to the hostname they were registered on, so register one separately on the subdomain (password and GitHub login work on any host that is configured for them).
+
 ## License
 
 [AGPL-3.0](LICENSE)

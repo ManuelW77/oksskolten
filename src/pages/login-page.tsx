@@ -98,7 +98,7 @@ export function LoginPage({ onLogin }: { onLogin?: (token: string) => void }) {
       if (onLogin && data.token) {
         onLogin(data.token)
       } else {
-        window.location.href = '/'
+        window.location.href = import.meta.env.BASE_URL
       }
     } catch (err: unknown) {
       // NotAllowedError = user cancelled the dialog
@@ -149,7 +149,7 @@ export function LoginPage({ onLogin }: { onLogin?: (token: string) => void }) {
       if (onLogin && data.token) {
         onLogin(data.token)
       } else {
-        window.location.href = '/'
+        window.location.href = import.meta.env.BASE_URL
       }
     } catch {
       setError(t('login.networkError'))

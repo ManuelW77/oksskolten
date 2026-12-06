@@ -101,7 +101,7 @@ export default defineConfig(({ mode }) => {
           maximumFileSizeToCacheInBytes: mode === 'demo' ? 5 * 1024 * 1024 : 2 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,svg,png,woff2}'],
           navigateFallback: 'index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/mobile/],
           runtimeCaching: [
             {
               urlPattern: /google\.com\/s2\/favicons/,
