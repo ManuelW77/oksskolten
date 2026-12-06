@@ -22,13 +22,13 @@ export function ArticleOverlay({ articleUrl, onClose }: ArticleOverlayProps) {
         >
           <DialogTitle className="sr-only">Article</DialogTitle>
           {/* Close button */}
-          <div className="sticky top-0 z-10 flex items-center h-12 px-4 bg-bg/80 backdrop-blur-sm border-b border-border" style={{ paddingTop: 'var(--safe-area-inset-top)' }}>
+          <div className="sticky top-0 z-10 flex items-center min-h-[3rem] px-3 pb-1 bg-bg/80 backdrop-blur-sm border-b border-border" style={{ paddingTop: 'var(--safe-area-inset-top)' }}>
             <button
               onClick={onClose}
-              className="flex items-center justify-center w-8 h-8 rounded-full hover:bg-hover transition-colors"
+              className="flex items-center justify-center w-11 h-11 rounded-full bg-hover active:opacity-70 transition-colors"
               aria-label="Close"
             >
-              <X className="w-5 h-5 text-muted" />
+              <X className="w-6 h-6 text-text" strokeWidth={2.25} />
             </button>
           </div>
           {articleUrl && <ArticleDetail articleUrl={articleUrl} />}
