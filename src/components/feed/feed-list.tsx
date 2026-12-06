@@ -4,6 +4,7 @@ import useSWR from 'swr'
 import { fetcher } from '../../lib/fetcher'
 import { useI18n } from '../../lib/i18n'
 import { MD_BREAKPOINT } from '../../lib/breakpoints'
+import { inboxUnreadTotal } from '../../lib/unreadCounts'
 import { Inbox, Plus, ChevronRight, Bookmark, ThumbsUp, Clock, Paperclip, Search, Command, ArrowBigUp, AlertTriangle, MessagesSquare, Tag } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Input } from '@/components/ui/input'
@@ -225,7 +226,7 @@ export function FeedList({ isOpen, onClose, onBackdropClose, onCollapse, onMarkA
 
   const showFeedActivity = settings.showFeedActivity
 
-  const totalUnread = feeds.reduce((sum, f) => sum + (f.disabled || f.type === 'clip' ? 0 : f.unread_count), 0)
+  const totalUnread = inboxUnreadTotal(feeds)
 
   function selectFeed(id: number | null) {
     if (id) {

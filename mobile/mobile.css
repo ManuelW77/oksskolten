@@ -47,3 +47,41 @@ body {
   min-width: 44px;
   min-height: 44px;
 }
+
+/* One-time prompt above the tab bar to allow the icon badge (iOS needs notification permission) */
+.mobile-badge-prompt {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 12px);
+  z-index: 31;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--color-border);
+  background-color: var(--color-bg-card, var(--color-bg));
+  color: var(--color-text);
+  font-size: 14px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+}
+
+.mobile-badge-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.mobile-badge-prompt-actions button {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  color: var(--color-muted);
+}
+
+.mobile-badge-prompt-actions button.primary {
+  background-color: var(--color-accent);
+  color: var(--color-accent-text, #fff);
+  font-weight: 600;
+}

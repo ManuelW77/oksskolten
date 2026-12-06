@@ -16,6 +16,9 @@ const dict = {
   // FeedList
   'feeds.title': { ja: 'フィード', en: 'Feeds', de: 'Feeds' },
   'feeds.inbox': { ja: 'Inbox', en: 'Inbox', de: 'Inbox' },
+  'mobile.badgePrompt': { ja: 'ホーム画面のアイコンに未読数を表示しますか？', en: 'Show the unread count on the app icon?', de: 'Anzahl ungelesener Artikel am App-Symbol anzeigen?' },
+  'mobile.badgeEnable': { ja: '有効にする', en: 'Enable', de: 'Aktivieren' },
+  'mobile.badgeDismiss': { ja: '今はしない', en: 'Not now', de: 'Nicht jetzt' },
   'feeds.add': { ja: 'フィード', en: 'Feed', de: 'Feed' },
   'feeds.theme': { ja: 'テーマ', en: 'Theme', de: 'Thema' },
   'feeds.colorMode': { ja: 'カラーモード', en: 'Color mode', de: 'Farbmodus' },

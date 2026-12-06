@@ -73,6 +73,11 @@ export function settleReads(mutate: ScopedMutator, ids: number[]): void {
   if (pending.size === 0) revalidateCounts(mutate)
 }
 
+/** Unread total shown on the Inbox (disabled feeds and the clip feed don't count). */
+export function inboxUnreadTotal(feeds: Pick<FeedWithCounts, 'disabled' | 'type' | 'unread_count'>[]): number {
+  return feeds.reduce((sum, f) => sum + (f.disabled || f.type === 'clip' ? 0 : f.unread_count), 0)
+}
+
 /** Test helper. */
 export function resetUnreadCountState(): void {
   counted.clear()

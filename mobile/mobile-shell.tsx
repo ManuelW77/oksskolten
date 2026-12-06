@@ -5,6 +5,7 @@ import type { AppShellProps } from '@/app'
 import { getPageType } from '@/app'
 import { useI18n, type MessageKey } from '@/lib/i18n'
 import { SearchDialog } from '@/components/ui/search-dialog'
+import { useAppBadge, AppBadgePrompt } from './app-badge'
 
 interface Tab {
   id: string
@@ -33,6 +34,7 @@ export function MobileShell({ children, openFeeds }: AppShellProps) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const [searchOpen, setSearchOpen] = useState(false)
+  useAppBadge()
 
   const showTabs = getPageType(pathname) === 'list' && !/^\/chat\/.+/.test(pathname)
 
@@ -68,6 +70,7 @@ export function MobileShell({ children, openFeeds }: AppShellProps) {
           </nav>
         </>
       )}
+      {showTabs && <AppBadgePrompt />}
       {searchOpen && <SearchDialog onClose={() => setSearchOpen(false)} />}
     </>
   )
